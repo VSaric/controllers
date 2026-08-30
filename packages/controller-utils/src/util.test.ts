@@ -1,18 +1,53 @@
-import { BN } from 'ethereumjs-util';
+import EthQuery from '@metamask/eth-query';
+import { assert, JsonRpcParams } from '@metamask/utils';
+import { BigNumber } from 'bignumber.js';
+import BN from 'bn.js';
 import nock from 'nock';
-import * as util from './util';
+
+import { FakeProvider } from '../../../tests/fake-provider.js';
+import { MAX_SAFE_CHAIN_ID } from './constants.js';
+import * as util from './util.js';
+
+type EverythingButNull =
+  | string
+  | number
+  | boolean
+  | object
+  | symbol
+  | undefined;
+
+type SendAsyncCallback<Result> = (
+  ...args:
+    | [error: EverythingButNull, result: undefined]
+    | [error: null, result: Result]
+) => void;
 
 const VALID = '4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0';
 const SOME_API = 'https://someapi.com';
 const SOME_FAILING_API = 'https://somefailingapi.com';
 
 describe('util', () => {
-  beforeEach(() => {
-    nock.cleanAll();
+  it('isSafeDynamicKey', () => {
+    expect(util.isSafeDynamicKey(util.toHex(MAX_SAFE_CHAIN_ID))).toBe(true);
+    expect(util.isSafeDynamicKey('')).toBe(true);
+    for (const badKey of util.PROTOTYPE_POLLUTION_BLOCKLIST) {
+      expect(util.isSafeDynamicKey(badKey)).toBe(false);
+    }
+    // @ts-expect-error - ensure that non-string input return false.
+    expect(util.isSafeDynamicKey(null)).toBe(false);
+  });
+  it('isSafeChainId', () => {
+    expect(util.isSafeChainId(util.toHex(MAX_SAFE_CHAIN_ID + 1))).toBe(false);
+    expect(util.isSafeChainId(util.toHex(MAX_SAFE_CHAIN_ID))).toBe(true);
+    expect(util.isSafeChainId(util.toHex(0))).toBe(false);
+    expect(util.isSafeChainId('0xinvalid')).toBe(false);
+    // @ts-expect-error - ensure that non-string args return false.
+    expect(util.isSafeChainId('test')).toBe(false);
   });
 
   it('bNToHex', () => {
     expect(util.BNToHex(new BN('1337'))).toBe('0x539');
+    expect(util.BNToHex(new BigNumber('1337'))).toBe('0x539');
   });
 
   it('fractionBN', () => {
@@ -27,12 +62,8 @@ describe('util', () => {
     expect(util.getBuyURL('1', 'foo', 1337)).toBe(
       'https://buy.coinbase.com/?code=9ec56d01-7e81-5017-930c-513daa27bb6a&amount=1337&address=foo&crypto_currency=ETH',
     );
-    expect(util.getBuyURL('3')).toBe('https://faucet.metamask.io/');
-    expect(util.getBuyURL('4')).toBe('https://www.rinkeby.io/');
     expect(util.getBuyURL('5')).toBe('https://goerli-faucet.slock.it/');
-    expect(util.getBuyURL('42')).toBe(
-      'https://github.com/kovan-testnet/faucet',
-    );
+    expect(util.getBuyURL('11155111')).toBe('https://sepoliafaucet.net/');
     expect(util.getBuyURL('unrecognized network ID')).toBeUndefined();
   });
 
@@ -57,11 +88,15 @@ describe('util', () => {
 
   describe('toHex', () => {
     it('converts a BN to a hex string prepended with "0x"', () => {
-      expect(util.toHex(new BN(4919))).toStrictEqual('0x1337');
+      expect(util.toHex(new BN(4919))).toBe('0x1337');
+    });
+
+    it('converts a bigint to a string prepended with "0x"', () => {
+      expect(util.toHex(4919n)).toBe('0x1337');
     });
 
     it('parses a string as a number in decimal format and converts it to a hex string prepended with "0x"', () => {
-      expect(util.toHex('4919')).toStrictEqual('0x1337');
+      expect(util.toHex('4919')).toBe('0x1337');
     });
 
     it('throws an error if given a string with decimals', () => {
@@ -69,7 +104,7 @@ describe('util', () => {
     });
 
     it('converts a number to a hex string prepended with "0x"', () => {
-      expect(util.toHex(4919)).toStrictEqual('0x1337');
+      expect(util.toHex(4919)).toBe('0x1337');
     });
 
     it('throws an error if given a float', () => {
@@ -77,7 +112,7 @@ describe('util', () => {
     });
 
     it('does nothing to a string that is already a "0x"-prepended hex value', () => {
-      expect(util.toHex('0x1337')).toStrictEqual('0x1337');
+      expect(util.toHex('0x1337')).toBe('0x1337');
     });
 
     it('throws an error if given a non-"0x"-prepended string that is not a valid hex value', () => {
@@ -126,7 +161,7 @@ describe('util', () => {
         123456000000600,
       );
       expect(util.gweiDecToWEIBN(1.000000016025).toNumber()).toBe(1000000016);
-      expect(util.gweiDecToWEIBN(1.0000000160000028).toNumber()).toBe(
+      expect(util.gweiDecToWEIBN('1.0000000160000028').toNumber()).toBe(
         1000000016,
       );
       expect(util.gweiDecToWEIBN(1.000000016522).toNumber()).toBe(1000000017);
@@ -257,28 +292,100 @@ describe('util', () => {
 
     it('should resolve', async () => {
       const response = await util.safelyExecuteWithTimeout(() => {
-        return new Promise((res) => setTimeout(() => res('response'), 200));
+        return new Promise((resolve) =>
+          setTimeout(() => resolve('response'), 200),
+        );
       });
-      expect(response).toStrictEqual('response');
+      expect(response).toBe('response');
     });
 
     it('should timeout', async () => {
       expect(
         await util.safelyExecuteWithTimeout(() => {
-          return new Promise((res) => setTimeout(res, 800));
+          return new Promise((resolve) => setTimeout(resolve, 800));
         }),
       ).toBeUndefined();
     });
   });
 
   describe('toChecksumHexAddress', () => {
-    const fullAddress = `0x${VALID}`;
-    it('should return address for valid address', () => {
-      expect(util.toChecksumHexAddress(fullAddress)).toBe(fullAddress);
+    it('should return an 0x-prefixed checksum address untouched', () => {
+      const address = '0x4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0';
+      expect(util.toChecksumHexAddress(address)).toBe(address);
     });
 
-    it('should return address for non prefix address', () => {
-      expect(util.toChecksumHexAddress(VALID)).toBe(fullAddress);
+    it('should prefix a non-0x-prefixed checksum address with 0x', () => {
+      expect(
+        util.toChecksumHexAddress('4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0'),
+      ).toBe('0x4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0');
+    });
+
+    it('should convert a non-checksum address to a checksum address', () => {
+      expect(
+        util.toChecksumHexAddress('0x4e1ff7229bddaf0a73df183a88d9c3a04cc975e0'),
+      ).toBe('0x4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0');
+    });
+
+    it('should return "0x" if given an empty string', () => {
+      expect(util.toChecksumHexAddress('')).toBe('0x');
+    });
+
+    it('should return the input untouched if it is undefined', () => {
+      expect(util.toChecksumHexAddress(undefined)).toBeUndefined();
+    });
+
+    it('should return the input untouched if it is null', () => {
+      expect(util.toChecksumHexAddress(null)).toBeNull();
+    });
+
+    it('should return the address untouched if it is not a valid hex address', () => {
+      expect(util.toChecksumHexAddress('0x1')).toBe('0x1');
+    });
+
+    it('should memoize results for same input', () => {
+      const testAddress = '4e1ff7229bddaf0a73df183a88d9c3a04cc975e0';
+
+      // Call the function multiple times with the same input
+      const result1 = util.toChecksumHexAddress(testAddress);
+      const result2 = util.toChecksumHexAddress(testAddress);
+      const result3 = util.toChecksumHexAddress(testAddress);
+
+      // All results should be identical
+      expect(result1).toBe('0x4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0');
+      expect(result2).toBe(result1);
+      expect(result3).toBe(result1);
+    });
+
+    it('should return different results for different inputs but still memoize each', () => {
+      const testAddress1 = '4e1ff7229bddaf0a73df183a88d9c3a04cc975e0';
+      const testAddress2 = '742d35cc6ba4c0a2b7e8b4c0b1b0c2b2b2b2b2b2';
+
+      // Call with first address multiple times
+      const result1a = util.toChecksumHexAddress(testAddress1);
+      const result1b = util.toChecksumHexAddress(testAddress1);
+
+      // Call with second address multiple times
+      const result2a = util.toChecksumHexAddress(testAddress2);
+      const result2b = util.toChecksumHexAddress(testAddress2);
+
+      // Results for same address should be identical
+      expect(result1b).toBe(result1a);
+      expect(result2b).toBe(result2a);
+
+      // Results for different addresses should be different
+      expect(result1a).not.toBe(result2a);
+    });
+
+    it('should memoize based on complete argument signature', () => {
+      const testAddress = '4e1ff7229bddaf0a73df183a88d9c3a04cc975e0';
+
+      // Call with string argument
+      const result1 = util.toChecksumHexAddress(testAddress);
+      const result2 = util.toChecksumHexAddress(testAddress);
+
+      // Both should be memoized and return the same result
+      expect(result2).toBe(result1);
+      expect(result1).toBe('0x4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0');
     });
   });
 
@@ -296,11 +403,88 @@ describe('util', () => {
         false,
       );
     });
+
+    it('should memoize results for same input', () => {
+      const validAddress = '4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0';
+
+      // Call the function multiple times with the same input
+      const result1 = util.isValidHexAddress(validAddress);
+      const result2 = util.isValidHexAddress(validAddress);
+      const result3 = util.isValidHexAddress(validAddress);
+
+      // All results should be identical
+      expect(result1).toBe(true);
+      expect(result2).toBe(result1);
+      expect(result3).toBe(result1);
+    });
+
+    it('should memoize results for same input with options', () => {
+      const validAddress = '4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0';
+      const options = { allowNonPrefixed: true };
+
+      // Call the function multiple times with the same input and options
+      const result1 = util.isValidHexAddress(validAddress, options);
+      const result2 = util.isValidHexAddress(validAddress, options);
+      const result3 = util.isValidHexAddress(validAddress, options);
+
+      // All results should be identical
+      expect(result1).toBe(true);
+      expect(result2).toBe(result1);
+      expect(result3).toBe(result1);
+    });
+
+    it('should return different results for different option combinations', () => {
+      const addressWithoutPrefix = '4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0';
+
+      // Call with different options
+      const result1 = util.isValidHexAddress(addressWithoutPrefix, {
+        allowNonPrefixed: true,
+      });
+      const result2 = util.isValidHexAddress(addressWithoutPrefix, {
+        allowNonPrefixed: false,
+      });
+
+      // Should return different results for different options
+      expect(result1).toBe(true);
+      expect(result2).toBe(false);
+
+      // But calling again with same options should return memoized results
+      const result1Again = util.isValidHexAddress(addressWithoutPrefix, {
+        allowNonPrefixed: true,
+      });
+      const result2Again = util.isValidHexAddress(addressWithoutPrefix, {
+        allowNonPrefixed: false,
+      });
+
+      expect(result1Again).toBe(result1);
+      expect(result2Again).toBe(result2);
+    });
+
+    it('should handle memoization with different address inputs', () => {
+      const validAddress = '4e1fF7229BDdAf0A73DF183a88d9c3a04cc975e0';
+      const invalidAddress = '0x00';
+
+      // Call with valid address multiple times
+      const validResult1 = util.isValidHexAddress(validAddress);
+      const validResult2 = util.isValidHexAddress(validAddress);
+
+      // Call with invalid address multiple times
+      const invalidResult1 = util.isValidHexAddress(invalidAddress);
+      const invalidResult2 = util.isValidHexAddress(invalidAddress);
+
+      // Results for same address should be identical
+      expect(validResult2).toBe(validResult1);
+      expect(invalidResult2).toBe(invalidResult1);
+
+      // Results should be correct
+      expect(validResult1).toBe(true);
+      expect(invalidResult1).toBe(false);
+    });
   });
 
   it('messageHexToString', () => {
     const str = util.hexToText('68656c6c6f207468657265');
-    expect(str).toStrictEqual('hello there');
+    expect(str).toBe('hello there');
   });
 
   it('isSmartContractCode', () => {
@@ -312,6 +496,26 @@ describe('util', () => {
     expect(toSmartContract2).toBe(false);
     expect(toSmartContract3).toBe(false);
     expect(toSmartContract4).toBe(true);
+  });
+
+  describe('HttpError', () => {
+    it('stores the status as an instance variable', () => {
+      const httpError = new util.HttpError(500);
+
+      expect(httpError.httpStatus).toBe(500);
+    });
+
+    it('has the expected default message', () => {
+      const httpError = new util.HttpError(500);
+
+      expect(httpError.message).toBe(`Fetch failed with status '500'`);
+    });
+
+    it('allows setting a custom message', () => {
+      const httpError = new util.HttpError(500, 'custom message');
+
+      expect(httpError.message).toBe('custom message');
+    });
   });
 
   describe('successfulFetch', () => {
@@ -329,6 +533,12 @@ describe('util', () => {
     it('should throw error for an unsuccessful fetch', async () => {
       await expect(util.successfulFetch(SOME_FAILING_API)).rejects.toThrow(
         `Fetch failed with status '500' for request '${SOME_FAILING_API}'`,
+      );
+    });
+
+    it('throws an HttpError', async () => {
+      await expect(util.successfulFetch(SOME_FAILING_API)).rejects.toThrow(
+        util.HttpError,
       );
     });
   });
@@ -354,31 +564,31 @@ describe('util', () => {
   describe('normalizeEnsName', () => {
     it('should normalize with valid 2LD', async () => {
       let valid = util.normalizeEnsName('metamask.eth');
-      expect(valid).toStrictEqual('metamask.eth');
+      expect(valid).toBe('metamask.eth');
       valid = util.normalizeEnsName('foobar1.eth');
-      expect(valid).toStrictEqual('foobar1.eth');
+      expect(valid).toBe('foobar1.eth');
       valid = util.normalizeEnsName('foo-bar.eth');
-      expect(valid).toStrictEqual('foo-bar.eth');
+      expect(valid).toBe('foo-bar.eth');
       valid = util.normalizeEnsName('1-foo-bar.eth');
-      expect(valid).toStrictEqual('1-foo-bar.eth');
+      expect(valid).toBe('1-foo-bar.eth');
     });
 
     it('should normalize with valid 2LD and "test" TLD', async () => {
       const valid = util.normalizeEnsName('metamask.test');
-      expect(valid).toStrictEqual('metamask.test');
+      expect(valid).toBe('metamask.test');
     });
 
     it('should normalize with valid 2LD and 3LD', async () => {
       let valid = util.normalizeEnsName('a.metamask.eth');
-      expect(valid).toStrictEqual('a.metamask.eth');
+      expect(valid).toBe('a.metamask.eth');
       valid = util.normalizeEnsName('aa.metamask.eth');
-      expect(valid).toStrictEqual('aa.metamask.eth');
+      expect(valid).toBe('aa.metamask.eth');
       valid = util.normalizeEnsName('a-a.metamask.eth');
-      expect(valid).toStrictEqual('a-a.metamask.eth');
+      expect(valid).toBe('a-a.metamask.eth');
       valid = util.normalizeEnsName('1-a.metamask.eth');
-      expect(valid).toStrictEqual('1-a.metamask.eth');
+      expect(valid).toBe('1-a.metamask.eth');
       valid = util.normalizeEnsName('1-2.metamask.eth');
-      expect(valid).toStrictEqual('1-2.metamask.eth');
+      expect(valid).toBe('1-2.metamask.eth');
     });
 
     it('should return null with invalid 2LD', async () => {
@@ -390,7 +600,7 @@ describe('util', () => {
       expect(invalid).toBeNull();
       invalid = util.normalizeEnsName('@metamask.eth');
       expect(invalid).toBeNull();
-      invalid = util.normalizeEnsName('foobar.eth');
+      invalid = util.normalizeEnsName('fo.eth');
       expect(invalid).toBeNull();
     });
 
@@ -407,9 +617,9 @@ describe('util', () => {
       expect(invalid).toBeNull();
     });
 
-    it('should return null with invalid 2LD and valid 3LD', async () => {
-      const invalid = util.normalizeEnsName('foo.barbaz.eth');
-      expect(invalid).toBeNull();
+    it('should normalize with valid 3LD', async () => {
+      const valid = util.normalizeEnsName('foo.barbaz.eth');
+      expect(valid).toBe('foo.barbaz.eth');
     });
 
     it('should return null with invalid TLD', async () => {
@@ -433,48 +643,76 @@ describe('util', () => {
   describe('query', () => {
     describe('when the given method exists directly on the EthQuery', () => {
       it('should call the method on the EthQuery and, if it is successful, return a promise that resolves to the result', async () => {
-        const ethQuery = {
-          getBlockByHash: (blockId: any, cb: any) => cb(null, { id: blockId }),
-        };
-        const result = await util.query(ethQuery, 'getBlockByHash', ['0x1234']);
+        class MockEthQuery extends EthQuery {
+          getBlockByHash(
+            blockId: unknown,
+            callback: (error: Error | null, value: unknown) => void,
+          ): void {
+            callback(null, { id: blockId });
+          }
+        }
+        const result = await util.query(
+          new MockEthQuery(new FakeProvider()),
+          'getBlockByHash',
+          ['0x1234'],
+        );
         expect(result).toStrictEqual({ id: '0x1234' });
       });
 
       it('should call the method on the EthQuery and, if it errors, return a promise that is rejected with the error', async () => {
-        const ethQuery = {
-          getBlockByHash: (_blockId: any, cb: any) =>
-            cb(new Error('uh oh'), null),
-        };
+        class MockEthQuery extends EthQuery {
+          getBlockByHash(
+            _blockId: unknown,
+            callback: (error: Error | null, value: unknown) => void,
+          ): void {
+            callback(new Error('uh oh'), null);
+          }
+        }
         await expect(
-          util.query(ethQuery, 'getBlockByHash', ['0x1234']),
+          util.query(new MockEthQuery(new FakeProvider()), 'getBlockByHash', [
+            '0x1234',
+          ]),
         ).rejects.toThrow('uh oh');
       });
     });
 
     describe('when the given method does not exist directly on the EthQuery', () => {
       it('should use sendAsync to call the RPC endpoint and, if it is successful, return a promise that resolves to the result', async () => {
-        const ethQuery = {
-          sendAsync: ({ method, params }: any, cb: any) => {
+        class MockEthQuery extends EthQuery {
+          sendAsync<Result>(
+            { method, params }: { method?: string; params?: JsonRpcParams },
+            callback: SendAsyncCallback<Result>,
+          ): void {
             if (method === 'eth_getBlockByHash') {
-              return cb(null, { id: params[0] });
+              assert(Array.isArray(params));
+              return callback(null, { id: params[0] } as Result);
             }
             throw new Error(`Unsupported method ${method}`);
-          },
-        };
-        const result = await util.query(ethQuery, 'eth_getBlockByHash', [
-          '0x1234',
-        ]);
+          }
+        }
+        const result = await util.query(
+          new MockEthQuery(new FakeProvider()),
+          'eth_getBlockByHash',
+          ['0x1234'],
+        );
         expect(result).toStrictEqual({ id: '0x1234' });
       });
 
       it('should use sendAsync to call the RPC endpoint and, if it errors, return a promise that is rejected with the error', async () => {
-        const ethQuery = {
-          sendAsync: (_args: any, cb: any) => {
-            cb(new Error('uh oh'), null);
-          },
-        };
+        class MockEthQuery extends EthQuery {
+          sendAsync<Result>(
+            _args: unknown,
+            callback: SendAsyncCallback<Result>,
+          ): void {
+            callback(new Error('uh oh'), undefined);
+          }
+        }
         await expect(
-          util.query(ethQuery, 'eth_getBlockByHash', ['0x1234']),
+          util.query(
+            new MockEthQuery(new FakeProvider()),
+            'eth_getBlockByHash',
+            ['0x1234'],
+          ),
         ).rejects.toThrow('uh oh');
       });
     });
@@ -482,19 +720,19 @@ describe('util', () => {
 
   describe('convertHexToDecimal', () => {
     it('should convert hex price to decimal', () => {
-      expect(util.convertHexToDecimal('0x50fd51da')).toStrictEqual(1358778842);
+      expect(util.convertHexToDecimal('0x50fd51da')).toBe(1358778842);
     });
 
     it('should return zero when undefined', () => {
-      expect(util.convertHexToDecimal(undefined)).toStrictEqual(0);
+      expect(util.convertHexToDecimal(undefined)).toBe(0);
     });
 
     it('should return a decimal string as the same decimal number', () => {
-      expect(util.convertHexToDecimal('1611')).toStrictEqual(1611);
+      expect(util.convertHexToDecimal('1611')).toBe(1611);
     });
 
     it('should return 0 when passed an invalid hex string', () => {
-      expect(util.convertHexToDecimal('0x12398u12')).toStrictEqual(0);
+      expect(util.convertHexToDecimal('0x12398u12')).toBe(0);
     });
   });
 
@@ -516,17 +754,7 @@ describe('util', () => {
 
     it('returns true for objects', () => {
       expect(util.isPlainObject({ foo: 'bar' })).toBe(true);
-      expect(util.isPlainObject({ foo: 'bar', test: { num: 5 } })).toBe(true);
-    });
-  });
-
-  describe('hasProperty', () => {
-    it('returns false for non existing properties', () => {
-      expect(util.hasProperty({ foo: 'bar' }, 'property')).toBe(false);
-    });
-
-    it('returns true for existing properties', () => {
-      expect(util.hasProperty({ foo: 'bar' }, 'foo')).toBe(true);
+      expect(util.isPlainObject({ foo: 'bar', test: { value: 5 } })).toBe(true);
     });
   });
 
@@ -554,7 +782,37 @@ describe('util', () => {
     });
 
     it('returns true for valid JSON', () => {
-      expect(util.isValidJson({ foo: 'bar', test: { num: 5 } })).toBe(true);
+      expect(util.isValidJson({ foo: 'bar', test: { value: 5 } })).toBe(true);
     });
+  });
+});
+
+describe('isEqualCaseInsensitive', () => {
+  it('returns false for non-string values', () => {
+    // @ts-expect-error Invalid type for testing purposes
+    expect(util.isEqualCaseInsensitive(null, null)).toBe(false);
+    // @ts-expect-error Invalid type for testing purposes
+    expect(util.isEqualCaseInsensitive(5, 5)).toBe(false);
+    // @ts-expect-error Invalid type for testing purposes
+    expect(util.isEqualCaseInsensitive(null, 'test')).toBe(false);
+    // @ts-expect-error Invalid type for testing purposes
+    expect(util.isEqualCaseInsensitive('test', null)).toBe(false);
+    // @ts-expect-error Invalid type for testing purposes
+    expect(util.isEqualCaseInsensitive(5, 'test')).toBe(false);
+    // @ts-expect-error Invalid type for testing purposes
+    expect(util.isEqualCaseInsensitive('test', 5)).toBe(false);
+  });
+
+  it('returns false for strings that are not equal', () => {
+    expect(util.isEqualCaseInsensitive('test', 'test1')).toBe(false);
+    expect(util.isEqualCaseInsensitive('test1', 'test')).toBe(false);
+  });
+
+  it('returns true for strings that are equal', () => {
+    expect(util.isEqualCaseInsensitive('test', 'TEST')).toBe(true);
+    expect(util.isEqualCaseInsensitive('test', 'test')).toBe(true);
+    expect(util.isEqualCaseInsensitive('TEST', 'TEST')).toBe(true);
+    expect(util.isEqualCaseInsensitive('test', 'Test')).toBe(true);
+    expect(util.isEqualCaseInsensitive('Test', 'test')).toBe(true);
   });
 });

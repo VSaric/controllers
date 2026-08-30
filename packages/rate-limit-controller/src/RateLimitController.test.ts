@@ -1,50 +1,72 @@
-import { ControllerMessenger } from '@metamask/base-controller';
-import {
-  RateLimitControllerActions,
-  RateLimitStateChange,
-  RateLimitController,
-  RateLimitMessenger,
-  GetRateLimitState,
-  CallApi,
-} from './RateLimitController';
+import { deriveStateFromMetadata } from '@metamask/base-controller';
+import { Messenger, MOCK_ANY_NAMESPACE } from '@metamask/messenger';
+import type {
+  MessengerActions,
+  MessengerEvents,
+  MockAnyNamespace,
+} from '@metamask/messenger';
 
-const name = 'RateLimitController';
+import type { RateLimitMessenger } from './RateLimitController.js';
+import { RateLimitController } from './RateLimitController.js';
+
+const controllerName = 'RateLimitController';
 
 const implementations = {
-  showNativeNotification: jest.fn(),
+  apiWithoutCustomLimit: {
+    method: jest.fn(),
+  },
+  apiWithCustomLimit: {
+    method: jest.fn(),
+    rateLimitCount: 2,
+    rateLimitTimeout: 3000,
+  },
 };
 
 type RateLimitedApis = typeof implementations;
 
+type AllRateLimitControllerActions = MessengerActions<
+  RateLimitMessenger<RateLimitedApis>
+>;
+
+type AllRateLimitControllerEvents = MessengerEvents<
+  RateLimitMessenger<RateLimitedApis>
+>;
+
+type RootMessenger = Messenger<
+  MockAnyNamespace,
+  AllRateLimitControllerActions,
+  AllRateLimitControllerEvents
+>;
+
 /**
- * Constructs a unrestricted controller messenger.
+ * Creates and returns a root messenger for testing
  *
- * @returns A unrestricted controller messenger.
+ * @returns A messenger instance
  */
-function getUnrestrictedMessenger() {
-  return new ControllerMessenger<
-    GetRateLimitState<RateLimitedApis> | CallApi<RateLimitedApis>,
-    RateLimitStateChange<RateLimitedApis>
-  >();
+function getRootMessenger(): RootMessenger {
+  return new Messenger({
+    namespace: MOCK_ANY_NAMESPACE,
+  });
 }
 
 /**
- * Constructs a restricted controller messenger.
+ * Constructs a messenger for the RateLimitController.
  *
- * @param controllerMessenger - An optional unrestricted messenger
- * @returns A restricted controller messenger.
+ * @param rootMessenger - An optional root messenger
+ * @returns A messenger for the RateLimitController.
  */
-function getRestrictedMessenger(
-  controllerMessenger = getUnrestrictedMessenger(),
-) {
-  return controllerMessenger.getRestricted<
-    typeof name,
-    RateLimitControllerActions<RateLimitedApis>['type'],
-    never
+function getMessenger(
+  rootMessenger = getRootMessenger(),
+): RateLimitMessenger<RateLimitedApis> {
+  return new Messenger<
+    typeof controllerName,
+    AllRateLimitControllerActions,
+    AllRateLimitControllerEvents,
+    RootMessenger
   >({
-    name,
-    allowedActions: ['RateLimitController:call'],
-  }) as RateLimitMessenger<RateLimitedApis>;
+    namespace: controllerName,
+    parent: rootMessenger,
+  });
 }
 
 const origin = 'snap_test';
@@ -56,55 +78,57 @@ describe('RateLimitController', () => {
   });
 
   afterEach(() => {
-    implementations.showNativeNotification.mockClear();
+    implementations.apiWithoutCustomLimit.method.mockClear();
+    implementations.apiWithCustomLimit.method.mockClear();
     jest.useRealTimers();
   });
 
   it('action: RateLimitController:call', async () => {
-    const unrestricted = getUnrestrictedMessenger();
-    const messenger = getRestrictedMessenger(unrestricted);
+    const rootMessenger = getRootMessenger();
+    const messenger = getMessenger(rootMessenger);
 
     // Registers action handlers
+    // eslint-disable-next-line no-new
     new RateLimitController({
       implementations,
       messenger,
     });
 
     expect(
-      await unrestricted.call(
+      await rootMessenger.call(
         'RateLimitController:call',
         origin,
-        'showNativeNotification',
+        'apiWithoutCustomLimit',
         origin,
         message,
       ),
     ).toBeUndefined();
 
-    expect(implementations.showNativeNotification).toHaveBeenCalledWith(
+    expect(implementations.apiWithoutCustomLimit.method).toHaveBeenCalledWith(
       origin,
       message,
     );
   });
 
-  it('uses showNativeNotification to show a notification', async () => {
-    const messenger = getRestrictedMessenger();
+  it('uses apiWithoutCustomLimit method', async () => {
+    const messenger = getMessenger();
 
     const controller = new RateLimitController({
       implementations,
       messenger,
     });
     expect(
-      await controller.call(origin, 'showNativeNotification', origin, message),
+      await controller.call(origin, 'apiWithoutCustomLimit', origin, message),
     ).toBeUndefined();
 
-    expect(implementations.showNativeNotification).toHaveBeenCalledWith(
+    expect(implementations.apiWithoutCustomLimit.method).toHaveBeenCalledWith(
       origin,
       message,
     );
   });
 
   it('returns false if rate-limited', async () => {
-    const messenger = getRestrictedMessenger();
+    const messenger = getMessenger();
     const controller = new RateLimitController({
       implementations,
       messenger,
@@ -112,63 +136,173 @@ describe('RateLimitController', () => {
     });
 
     expect(
-      await controller.call(origin, 'showNativeNotification', origin, message),
+      await controller.call(origin, 'apiWithoutCustomLimit', origin, message),
     ).toBeUndefined();
 
     await expect(
-      controller.call(origin, 'showNativeNotification', origin, message),
+      controller.call(origin, 'apiWithoutCustomLimit', origin, message),
     ).rejects.toThrow(
-      `"showNativeNotification" is currently rate-limited. Please try again later`,
+      `"apiWithoutCustomLimit" is currently rate-limited. Please try again later`,
     );
-    expect(implementations.showNativeNotification).toHaveBeenCalledTimes(1);
-    expect(implementations.showNativeNotification).toHaveBeenCalledWith(
+
+    expect(
+      await controller.call(origin, 'apiWithCustomLimit', origin, message),
+    ).toBeUndefined();
+
+    expect(
+      await controller.call(origin, 'apiWithCustomLimit', origin, message),
+    ).toBeUndefined();
+
+    await expect(
+      controller.call(origin, 'apiWithCustomLimit', origin, message),
+    ).rejects.toThrow(
+      `"apiWithCustomLimit" is currently rate-limited. Please try again later`,
+    );
+
+    expect(implementations.apiWithoutCustomLimit.method).toHaveBeenCalledTimes(
+      1,
+    );
+
+    expect(implementations.apiWithCustomLimit.method).toHaveBeenCalledTimes(2);
+
+    expect(implementations.apiWithoutCustomLimit.method).toHaveBeenCalledWith(
+      origin,
+      message,
+    );
+
+    expect(implementations.apiWithCustomLimit.method).toHaveBeenCalledWith(
       origin,
       message,
     );
   });
 
   it('rate limit is reset after timeout', async () => {
-    const messenger = getRestrictedMessenger();
+    const messenger = getMessenger();
     const controller = new RateLimitController({
       implementations,
       messenger,
       rateLimitCount: 1,
     });
     expect(
-      await controller.call(origin, 'showNativeNotification', origin, message),
+      await controller.call(origin, 'apiWithoutCustomLimit', origin, message),
     ).toBeUndefined();
     jest.runAllTimers();
     expect(
-      await controller.call(origin, 'showNativeNotification', origin, message),
+      await controller.call(origin, 'apiWithoutCustomLimit', origin, message),
     ).toBeUndefined();
-    expect(implementations.showNativeNotification).toHaveBeenCalledTimes(2);
-    expect(implementations.showNativeNotification).toHaveBeenCalledWith(
+
+    expect(
+      await controller.call(origin, 'apiWithCustomLimit', origin, message),
+    ).toBeUndefined();
+
+    expect(
+      await controller.call(origin, 'apiWithCustomLimit', origin, message),
+    ).toBeUndefined();
+
+    jest.runAllTimers();
+
+    expect(
+      await controller.call(origin, 'apiWithCustomLimit', origin, message),
+    ).toBeUndefined();
+
+    expect(implementations.apiWithoutCustomLimit.method).toHaveBeenCalledTimes(
+      2,
+    );
+    expect(implementations.apiWithoutCustomLimit.method).toHaveBeenCalledWith(
+      origin,
+      message,
+    );
+
+    expect(implementations.apiWithCustomLimit.method).toHaveBeenCalledTimes(3);
+    expect(implementations.apiWithCustomLimit.method).toHaveBeenCalledWith(
       origin,
       message,
     );
   });
 
   it('timeout is only applied once per window', async () => {
-    const messenger = getRestrictedMessenger();
+    const messenger = getMessenger();
     const controller = new RateLimitController({
       implementations,
       messenger,
       rateLimitCount: 2,
     });
     expect(
-      await controller.call(origin, 'showNativeNotification', origin, message),
+      await controller.call(origin, 'apiWithoutCustomLimit', origin, message),
     ).toBeUndefined();
     jest.advanceTimersByTime(2500);
     expect(
-      await controller.call(origin, 'showNativeNotification', origin, message),
+      await controller.call(origin, 'apiWithoutCustomLimit', origin, message),
     ).toBeUndefined();
-    expect(controller.state.requests.showNativeNotification[origin]).toBe(2);
+    expect(controller.state.requests.apiWithoutCustomLimit[origin]).toBe(2);
     jest.advanceTimersByTime(2500);
-    expect(controller.state.requests.showNativeNotification[origin]).toBe(0);
+    expect(controller.state.requests.apiWithoutCustomLimit[origin]).toBe(0);
     expect(
-      await controller.call(origin, 'showNativeNotification', origin, message),
+      await controller.call(origin, 'apiWithoutCustomLimit', origin, message),
     ).toBeUndefined();
     jest.advanceTimersByTime(2500);
-    expect(controller.state.requests.showNativeNotification[origin]).toBe(1);
+    expect(controller.state.requests.apiWithoutCustomLimit[origin]).toBe(1);
+  });
+
+  describe('metadata', () => {
+    it('includes expected state in debug snapshots', () => {
+      const controller = new RateLimitController({
+        implementations,
+        messenger: getMessenger(),
+      });
+
+      expect(
+        deriveStateFromMetadata(
+          controller.state,
+          controller.metadata,
+          'includeInDebugSnapshot',
+        ),
+      ).toMatchInlineSnapshot(`{}`);
+    });
+
+    it('includes expected state in state logs', () => {
+      const controller = new RateLimitController({
+        implementations,
+        messenger: getMessenger(),
+      });
+
+      expect(
+        deriveStateFromMetadata(
+          controller.state,
+          controller.metadata,
+          'includeInStateLogs',
+        ),
+      ).toMatchInlineSnapshot(`{}`);
+    });
+
+    it('persists expected state', () => {
+      const controller = new RateLimitController({
+        implementations,
+        messenger: getMessenger(),
+      });
+
+      expect(
+        deriveStateFromMetadata(
+          controller.state,
+          controller.metadata,
+          'persist',
+        ),
+      ).toMatchInlineSnapshot(`{}`);
+    });
+
+    it('exposes expected state to UI', () => {
+      const controller = new RateLimitController({
+        implementations,
+        messenger: getMessenger(),
+      });
+
+      expect(
+        deriveStateFromMetadata(
+          controller.state,
+          controller.metadata,
+          'usedInUi',
+        ),
+      ).toMatchInlineSnapshot(`{}`);
+    });
   });
 });

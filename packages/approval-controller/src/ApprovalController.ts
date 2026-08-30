@@ -1,24 +1,114 @@
-import type { Patch } from 'immer';
-import { EthereumRpcError, ethErrors } from 'eth-rpc-errors';
-import { nanoid } from 'nanoid';
-import {
-  BaseControllerV2,
-  RestrictedControllerMessenger,
+import { BaseController } from '@metamask/base-controller';
+import type {
+  ControllerGetStateAction,
+  StateMetadata,
 } from '@metamask/base-controller';
-import { Json } from '@metamask/controller-utils';
-import { ApprovalRequestNotFoundError } from './errors';
+import type { ControllerStateChangeEvent } from '@metamask/base-controller';
+import type { Messenger } from '@metamask/messenger';
+import type { JsonRpcError, DataWithOptionalCause } from '@metamask/rpc-errors';
+import { rpcErrors } from '@metamask/rpc-errors';
+import type { Json, OptionalField } from '@metamask/utils';
+import { nanoid } from 'nanoid';
+
+import type { ApprovalControllerMethodActions } from './ApprovalController-method-action-types.js';
+import {
+  ApprovalRequestNotFoundError,
+  ApprovalRequestNoResultSupportError,
+  EndInvalidFlowError,
+  NoApprovalFlowsError,
+  MissingApprovalFlowError,
+} from './errors.js';
+
+// Constants
+
+// Avoiding dependency on controller-utils
+export const ORIGIN_METAMASK = 'metamask';
+export const APPROVAL_TYPE_RESULT_ERROR = 'result_error';
+export const APPROVAL_TYPE_RESULT_SUCCESS = 'result_success';
 
 const controllerName = 'ApprovalController';
 
-type ApprovalPromiseResolve = (value?: unknown) => void;
+const stateMetadata: StateMetadata<ApprovalControllerState> = {
+  pendingApprovals: {
+    includeInStateLogs: true,
+    persist: false,
+    includeInDebugSnapshot: true,
+    usedInUi: true,
+  },
+  pendingApprovalCount: {
+    includeInStateLogs: true,
+    persist: false,
+    includeInDebugSnapshot: false,
+    usedInUi: true,
+  },
+  approvalFlows: {
+    includeInStateLogs: true,
+    persist: false,
+    includeInDebugSnapshot: false,
+    usedInUi: true,
+  },
+};
+
+const getAlreadyPendingMessage = (origin: string, type: string) =>
+  `Request of type '${type}' already pending for origin ${origin}. Please wait.`;
+
+const getDefaultState = (): ApprovalControllerState => {
+  return {
+    pendingApprovals: {},
+    pendingApprovalCount: 0,
+    approvalFlows: [],
+  };
+};
+
+// === MESSENGER ===
+
+const MESSENGER_EXPOSED_METHODS = [
+  'acceptRequest',
+  'add',
+  'addAndShowApprovalRequest',
+  'addRequest',
+  'clearRequests',
+  'endFlow',
+  'get',
+  'getApprovalCount',
+  'getTotalApprovalCount',
+  'hasRequest',
+  'rejectRequest',
+  'setFlowLoadingText',
+  'showError',
+  'showSuccess',
+  'startFlow',
+  'updateRequestState',
+] as const;
+
+// Internal Types
+
+type ApprovalPromiseResolve = (value?: unknown | AddResult) => void;
+
 type ApprovalPromiseReject = (error?: unknown) => void;
 
 type ApprovalRequestData = Record<string, Json> | null;
+
+type ApprovalRequestState = Record<string, Json> | null;
 
 type ApprovalCallbacks = {
   resolve: ApprovalPromiseResolve;
   reject: ApprovalPromiseReject;
 };
+
+type ApprovalFlow = {
+  id: string;
+  loadingText: string | null;
+};
+
+type ResultOptions = {
+  flowToEnd?: string;
+  header?: (string | ResultComponent)[];
+  icon?: string | null;
+  title?: string | null;
+};
+
+// Miscellaneous Types
 
 export type ApprovalRequest<RequestData extends ApprovalRequestData> = {
   /**
@@ -38,106 +128,184 @@ export type ApprovalRequest<RequestData extends ApprovalRequestData> = {
 
   /**
    * The type of the approval request.
+   * Unfortunately, not all values will match the `ApprovalType` enum, so we are using `string` here.
+   * TODO: Replace `string` with `ApprovalType` when all `type` values used by the clients can be encompassed by the `ApprovalType` enum.
    */
   type: string;
 
   /**
    * Additional data associated with the request.
-   * TODO:TS4.4 make optional
    */
   requestData: RequestData;
+
+  /**
+   * Additional mutable state associated with the request
+   */
+  requestState: ApprovalRequestState;
+
+  /**
+   * Whether the request expects a result object to be returned instead of just the approval value.
+   */
+  expectsResult: boolean;
 };
 
-type ShowApprovalRequest = () => void | Promise<void>;
+export type ApprovalFlowState = ApprovalFlow;
 
 export type ApprovalControllerState = {
   pendingApprovals: Record<string, ApprovalRequest<Record<string, Json>>>;
   pendingApprovalCount: number;
+  approvalFlows: ApprovalFlowState[];
 };
 
-const stateMetadata = {
-  pendingApprovals: { persist: false, anonymous: true },
-  pendingApprovalCount: { persist: false, anonymous: false },
+export type ApprovalControllerMessenger = Messenger<
+  typeof controllerName,
+  ApprovalControllerActions,
+  ApprovalControllerEvents
+>;
+
+// Option Types
+
+export type ShowApprovalRequest = () => void | Promise<void>;
+
+export type ResultComponent = {
+  /**
+   * A unique identifier for this instance of the component.
+   */
+  key: string;
+
+  /**
+   * The name of the component to render.
+   */
+  name: string;
+
+  /**
+   * Any properties required by the component.
+   */
+  properties?: Record<string, unknown>;
+
+  /**
+   * Any child components to render inside the component.
+   */
+  children?: string | ResultComponent | (string | ResultComponent)[];
 };
 
-const getAlreadyPendingMessage = (origin: string, type: string) =>
-  `Request of type '${type}' already pending for origin ${origin}. Please wait.`;
-
-const getDefaultState = (): ApprovalControllerState => {
-  return {
-    pendingApprovals: {},
-    pendingApprovalCount: 0,
-  };
+export type ApprovalControllerOptions = {
+  messenger: ApprovalControllerMessenger;
+  showApprovalRequest: ShowApprovalRequest;
+  state?: Partial<ApprovalControllerState>;
+  typesExcludedFromRateLimiting?: string[];
 };
 
-export type GetApprovalsState = {
-  type: `${typeof controllerName}:getState`;
-  handler: () => ApprovalControllerState;
-};
-
-export type ClearApprovalRequests = {
-  type: `${typeof controllerName}:clearRequests`;
-  handler: (error: EthereumRpcError<unknown>) => void;
-};
-
-type AddApprovalOptions = {
+export type AddApprovalOptions = {
   id?: string;
   origin: string;
   type: string;
   requestData?: Record<string, Json>;
+  requestState?: Record<string, Json>;
+  expectsResult?: boolean;
 };
 
-export type AddApprovalRequest = {
-  type: `${typeof controllerName}:addRequest`;
-  handler: (
-    opts: AddApprovalOptions,
-    shouldShowRequest: boolean,
-  ) => ReturnType<ApprovalController['add']>;
+export type UpdateRequestStateOptions = {
+  id: string;
+  requestState: Record<string, Json>;
 };
 
-export type HasApprovalRequest = {
-  type: `${typeof controllerName}:hasRequest`;
-  handler: ApprovalController['has'];
+export type AcceptOptions = {
+  /**
+   * Whether to resolve the returned promise only when the request creator indicates the success of the
+   * post-approval logic using the result callbacks.
+   * If false or unspecified, the promise will resolve immediately.
+   */
+  waitForResult?: boolean;
+
+  /**
+   * Whether to delete the approval request after a result callback is called.
+   * If false or unspecified, the approval request will be deleted immediately.
+   * Ignored if `waitForResult` is false or unspecified.
+   */
+  deleteAfterResult?: boolean;
 };
 
-export type AcceptRequest = {
-  type: `${typeof controllerName}:acceptRequest`;
-  handler: ApprovalController['accept'];
+export type StartFlowOptions = OptionalField<
+  ApprovalFlow,
+  'id' | 'loadingText'
+> & { show?: boolean };
+
+export type EndFlowOptions = Pick<ApprovalFlow, 'id'>;
+
+export type SetFlowLoadingTextOptions = ApprovalFlow;
+
+export type SuccessOptions = ResultOptions & {
+  message?: string | ResultComponent | (string | ResultComponent)[];
 };
 
-export type RejectRequest = {
-  type: `${typeof controllerName}:rejectRequest`;
-  handler: ApprovalController['reject'];
+export type ErrorOptions = ResultOptions & {
+  error?: string | ResultComponent | (string | ResultComponent)[];
 };
 
-export type ApprovalControllerActions =
-  | GetApprovalsState
-  | ClearApprovalRequests
-  | AddApprovalRequest
-  | HasApprovalRequest
-  | AcceptRequest
-  | RejectRequest;
+// Result Types
 
-export type ApprovalStateChange = {
-  type: `${typeof controllerName}:stateChange`;
-  payload: [ApprovalControllerState, Patch[]];
+export type AcceptResultCallbacks = {
+  /**
+   * Inform the request acceptor that the post-approval logic was successful.
+   *
+   * @param value - An optional value generated by the post-approval logic.
+   */
+  success: (value?: unknown) => void;
+
+  /**
+   * Inform the request acceptor that the post-approval logic failed.
+   *
+   * @param error - The reason for the failure.
+   */
+  error: (error: Error) => void;
 };
+
+export type AddResult = {
+  /**
+   * An optional value provided by the request acceptor.
+   */
+  value?: unknown;
+
+  /**
+   * Callback functions that must be used to indicate to the request acceptor whether the post-approval logic was successful or not.
+   * Will be undefined if the request acceptor did not specify that they want to wait for a result.
+   */
+  resultCallbacks?: AcceptResultCallbacks;
+};
+
+export type AcceptResult = {
+  /**
+   * An optional value provided by the request creator when indicating a successful result.
+   */
+  value?: unknown;
+};
+
+export type ApprovalFlowStartResult = ApprovalFlow;
+
+export type SuccessResult = Record<string, never>;
+
+export type ErrorResult = Record<string, never>;
+
+// Event Types
+
+export type ApprovalStateChange = ControllerStateChangeEvent<
+  typeof controllerName,
+  ApprovalControllerState
+>;
 
 export type ApprovalControllerEvents = ApprovalStateChange;
 
-export type ApprovalControllerMessenger = RestrictedControllerMessenger<
+// Action Types
+
+export type ApprovalControllerGetStateAction = ControllerGetStateAction<
   typeof controllerName,
-  ApprovalControllerActions,
-  ApprovalControllerEvents,
-  never,
-  never
+  ApprovalControllerState
 >;
 
-type ApprovalControllerOptions = {
-  messenger: ApprovalControllerMessenger;
-  showApprovalRequest: ShowApprovalRequest;
-  state?: Partial<ApprovalControllerState>;
-};
+export type ApprovalControllerActions =
+  | ApprovalControllerGetStateAction
+  | ApprovalControllerMethodActions;
 
 /**
  * Controller for managing requests that require user approval.
@@ -148,16 +316,18 @@ type ApprovalControllerOptions = {
  * Adding a request returns a promise that resolves or rejects when the request
  * is approved or denied, respectively.
  */
-export class ApprovalController extends BaseControllerV2<
+export class ApprovalController extends BaseController<
   typeof controllerName,
   ApprovalControllerState,
   ApprovalControllerMessenger
 > {
-  private _approvals: Map<string, ApprovalCallbacks>;
+  readonly #approvals: Map<string, ApprovalCallbacks>;
 
-  private _origins: Map<string, Set<string>>;
+  readonly #origins: Map<string, Map<string, number>>;
 
-  private _showApprovalRequest: () => void;
+  readonly #showApprovalRequest: () => void;
+
+  readonly #typesExcludedFromRateLimiting: string[];
 
   /**
    * Construct an Approval controller.
@@ -165,13 +335,15 @@ export class ApprovalController extends BaseControllerV2<
    * @param options - The controller options.
    * @param options.showApprovalRequest - Function for opening the UI such that
    * the request can be displayed to the user.
-   * @param options.messenger - The restricted controller messenger for the Approval controller.
+   * @param options.messenger - The restricted messenger for the Approval controller.
    * @param options.state - The initial controller state.
+   * @param options.typesExcludedFromRateLimiting - Array of approval types which allow multiple pending approval requests from the same origin.
    */
   constructor({
     messenger,
     showApprovalRequest,
     state = {},
+    typesExcludedFromRateLimiting = [],
   }: ApprovalControllerOptions) {
     super({
       name: controllerName,
@@ -180,51 +352,48 @@ export class ApprovalController extends BaseControllerV2<
       state: { ...getDefaultState(), ...state },
     });
 
-    this._approvals = new Map();
-    this._origins = new Map();
-    this._showApprovalRequest = showApprovalRequest;
-    this.registerMessageHandlers();
+    this.#approvals = new Map();
+    this.#origins = new Map();
+    // TODO: Either fix this lint violation or explain why it's necessary to ignore.
+    // eslint-disable-next-line @typescript-eslint/no-misused-promises
+    this.#showApprovalRequest = showApprovalRequest;
+    this.#typesExcludedFromRateLimiting = typesExcludedFromRateLimiting;
+    this.messenger.registerMethodActionHandlers(
+      this,
+      MESSENGER_EXPOSED_METHODS,
+    );
   }
 
   /**
-   * Constructor helper for registering this controller's messaging system
-   * actions.
+   * Adds an approval request per the given arguments, optionally showing
+   * the approval request to the user.
+   *
+   * @param opts - Options bag.
+   * @param opts.id - The id of the approval request. A random id will be
+   * generated if none is provided.
+   * @param opts.origin - The origin of the approval request.
+   * @param opts.type - The type associated with the approval request.
+   * @param opts.requestData - Additional data associated with the request,
+   * if any.
+   * @param opts.requestState - Additional state associated with the request,
+   * if any.
+   * @param shouldShowRequest - Whether to show the approval request to the user.
+   * @returns The approval promise.
    */
-  private registerMessageHandlers(): void {
-    this.messagingSystem.registerActionHandler(
-      `${controllerName}:clearRequests` as const,
-      this.clear.bind(this),
-    );
-
-    this.messagingSystem.registerActionHandler(
-      `${controllerName}:addRequest` as const,
-      (opts: AddApprovalOptions, shouldShowRequest: boolean) => {
-        if (shouldShowRequest) {
-          return this.addAndShowApprovalRequest(opts);
-        }
-        return this.add(opts);
-      },
-    );
-
-    this.messagingSystem.registerActionHandler(
-      `${controllerName}:hasRequest` as const,
-      this.has.bind(this),
-    );
-
-    this.messagingSystem.registerActionHandler(
-      `${controllerName}:acceptRequest` as const,
-      this.accept.bind(this),
-    );
-
-    this.messagingSystem.registerActionHandler(
-      `${controllerName}:rejectRequest` as const,
-      this.reject.bind(this),
-    );
+  addRequest(
+    opts: AddApprovalOptions,
+    shouldShowRequest: boolean,
+  ): Promise<unknown> {
+    if (shouldShowRequest) {
+      return this.addAndShowApprovalRequest(opts);
+    }
+    return this.add(opts);
   }
 
   /**
    * Adds an approval request per the given arguments, calls the show approval
-   * request function, and returns the associated approval promise.
+   * request function, and returns the associated approval promise resolving to
+   * an AddResult object.
    *
    * There can only be one approval per origin and type. An error is thrown if
    * attempting to add an invalid or duplicate request.
@@ -235,23 +404,50 @@ export class ApprovalController extends BaseControllerV2<
    * @param opts.origin - The origin of the approval request.
    * @param opts.type - The type associated with the approval request.
    * @param opts.requestData - Additional data associated with the request,
+   * @param opts.requestState - Additional state associated with the request,
    * if any.
-   * @returns The approval promise.
+   * @returns The approval promise resolving to an AddResult object.
    */
+  addAndShowApprovalRequest(
+    opts: AddApprovalOptions & { expectsResult: true },
+  ): Promise<AddResult>;
+
+  /**
+   * Adds an approval request per the given arguments, calls the show approval
+   * request function, and returns the associated approval promise resolving
+   * to a value provided during acceptance.
+   *
+   * There can only be one approval per origin and type. An error is thrown if
+   * attempting to add an invalid or duplicate request.
+   *
+   * @param opts - Options bag.
+   * @param opts.id - The id of the approval request. A random id will be
+   * generated if none is provided.
+   * @param opts.origin - The origin of the approval request.
+   * @param opts.type - The type associated with the approval request.
+   * @param opts.requestData - Additional data associated with the request,
+   * @param opts.requestState - Additional state associated with the request,
+   * if any.
+   * @returns The approval promise resolving to a value provided during acceptance.
+   */
+  addAndShowApprovalRequest(opts: AddApprovalOptions): Promise<unknown>;
+
   addAndShowApprovalRequest(opts: AddApprovalOptions): Promise<unknown> {
-    const promise = this._add(
+    const promise = this.#add(
       opts.origin,
       opts.type,
       opts.id,
       opts.requestData,
+      opts.requestState,
+      opts.expectsResult,
     );
-    this._showApprovalRequest();
+    this.#showApprovalRequest();
     return promise;
   }
 
   /**
    * Adds an approval request per the given arguments and returns the approval
-   * promise.
+   * promise resolving to an AddResult object.
    *
    * There can only be one approval per origin and type. An error is thrown if
    * attempting to add an invalid or duplicate request.
@@ -263,10 +459,37 @@ export class ApprovalController extends BaseControllerV2<
    * @param opts.type - The type associated with the approval request.
    * @param opts.requestData - Additional data associated with the request,
    * if any.
-   * @returns The approval promise.
+   * @returns The approval promise resolving to an AddResult object.
    */
-  add(opts: AddApprovalOptions): Promise<unknown> {
-    return this._add(opts.origin, opts.type, opts.id, opts.requestData);
+  add(opts: AddApprovalOptions & { expectsResult: true }): Promise<AddResult>;
+
+  /**
+   * Adds an approval request per the given arguments and returns the approval
+   * promise resolving to a value provided during acceptance.
+   *
+   * There can only be one approval per origin and type. An error is thrown if
+   * attempting to add an invalid or duplicate request.
+   *
+   * @param opts - Options bag.
+   * @param opts.id - The id of the approval request. A random id will be
+   * generated if none is provided.
+   * @param opts.origin - The origin of the approval request.
+   * @param opts.type - The type associated with the approval request.
+   * @param opts.requestData - Additional data associated with the request,
+   * if any.
+   * @returns The approval promise resolving to a value provided during acceptance.
+   */
+  add(opts: AddApprovalOptions): Promise<unknown>;
+
+  add(opts: AddApprovalOptions): Promise<unknown | AddResult> {
+    return this.#add(
+      opts.origin,
+      opts.type,
+      opts.id,
+      opts.requestData,
+      opts.requestState,
+      opts.expectsResult,
+    );
   }
 
   /**
@@ -301,11 +524,13 @@ export class ApprovalController extends BaseControllerV2<
     const { origin, type: _type } = opts;
 
     if (origin && _type) {
-      return Number(Boolean(this._origins.get(origin)?.has(_type)));
+      return this.#origins.get(origin)?.get(_type) || 0;
     }
 
     if (origin) {
-      return this._origins.get(origin)?.size || 0;
+      return Array.from(
+        (this.#origins.get(origin) || new Map()).values(),
+      ).reduce((total, value) => total + value, 0);
     }
 
     // Only "type" was specified
@@ -342,14 +567,16 @@ export class ApprovalController extends BaseControllerV2<
    * @param opts.type - The type to check for.
    * @returns `true` if a matching approval is found, and `false` otherwise.
    */
-  has(opts: { id?: string; origin?: string; type?: string } = {}): boolean {
+  hasRequest(
+    opts: { id?: string; origin?: string; type?: string } = {},
+  ): boolean {
     const { id, origin, type: _type } = opts;
 
     if (id) {
       if (typeof id !== 'string') {
         throw new Error('May not specify non-string id.');
       }
-      return this._approvals.has(id);
+      return this.#approvals.has(id);
     }
 
     if (_type && typeof _type !== 'string') {
@@ -363,9 +590,9 @@ export class ApprovalController extends BaseControllerV2<
 
       // Check origin and type pair if type also specified
       if (_type) {
-        return Boolean(this._origins.get(origin)?.has(_type));
+        return Boolean(this.#origins.get(origin)?.get(_type));
       }
-      return this._origins.has(origin);
+      return this.#origins.has(origin);
     }
 
     if (_type) {
@@ -387,9 +614,53 @@ export class ApprovalController extends BaseControllerV2<
    *
    * @param id - The id of the approval request.
    * @param value - The value to resolve the approval promise with.
+   * @param options - Options bag.
+   * @returns A promise that either resolves once a result is provided by
+   * the creator of the approval request, or immediately if `options.waitForResult`
+   * is `false` or `undefined`.
    */
-  accept(id: string, value?: unknown): void {
-    this._deleteApprovalAndGetCallbacks(id).resolve(value);
+  acceptRequest(
+    id: string,
+    value?: unknown,
+    options?: AcceptOptions,
+  ): Promise<AcceptResult> {
+    // Safe to cast as the delete method below will throw if the ID is not found
+    const approval = this.get(id) as ApprovalRequest<ApprovalRequestData>;
+    const requestPromise = this.#getCallbacks(id);
+    let requestDeleted = false;
+
+    if (!options?.deleteAfterResult || !options.waitForResult) {
+      this.#delete(id);
+      requestDeleted = true;
+    }
+
+    return new Promise<AcceptResult>((resolve, reject) => {
+      const resultCallbacks: AcceptResultCallbacks = {
+        success: (acceptValue?: unknown) => resolve({ value: acceptValue }),
+        error: reject,
+      };
+
+      if (options?.waitForResult && !approval.expectsResult) {
+        reject(new ApprovalRequestNoResultSupportError(id));
+        return;
+      }
+
+      const resultValue = options?.waitForResult ? resultCallbacks : undefined;
+
+      const resolveValue = approval.expectsResult
+        ? { value, resultCallbacks: resultValue }
+        : value;
+
+      requestPromise.resolve(resolveValue);
+
+      if (!options?.waitForResult) {
+        resolve({ value: undefined });
+      }
+    }).finally(() => {
+      if (!requestDeleted) {
+        this.#delete(id);
+      }
+    });
   }
 
   /**
@@ -399,22 +670,160 @@ export class ApprovalController extends BaseControllerV2<
    * @param id - The id of the approval request.
    * @param error - The error to reject the approval promise with.
    */
-  reject(id: string, error: unknown): void {
-    this._deleteApprovalAndGetCallbacks(id).reject(error);
+  rejectRequest(id: string, error: unknown): void {
+    const callbacks = this.#getCallbacks(id);
+    this.#delete(id);
+    callbacks.reject(error);
   }
 
   /**
    * Rejects and deletes all approval requests.
    *
-   * @param rejectionError - The EthereumRpcError to reject the approval
+   * @param rejectionError - The JsonRpcError to reject the approval
    * requests with.
    */
-  clear(rejectionError: EthereumRpcError<unknown>): void {
-    for (const id of this._approvals.keys()) {
-      this.reject(id, rejectionError);
+  clearRequests(rejectionError: JsonRpcError<DataWithOptionalCause>): void {
+    for (const id of this.#approvals.keys()) {
+      this.rejectRequest(id, rejectionError);
     }
-    this._origins.clear();
-    this.update(() => getDefaultState());
+    this.#origins.clear();
+    this.update((draftState) => {
+      draftState.pendingApprovals = {};
+      draftState.pendingApprovalCount = 0;
+    });
+  }
+
+  /**
+   * Updates the request state of the approval with the given id.
+   *
+   * @param opts - Options bag.
+   * @param opts.id - The id of the approval request.
+   * @param opts.requestState - Additional data associated with the request
+   */
+  updateRequestState(opts: UpdateRequestStateOptions): void {
+    if (!this.state.pendingApprovals[opts.id]) {
+      throw new ApprovalRequestNotFoundError(opts.id);
+    }
+
+    this.update((draftState) => {
+      draftState.pendingApprovals[opts.id].requestState =
+        opts.requestState as never;
+    });
+  }
+
+  /**
+   * Starts a new approval flow.
+   *
+   * @param opts - Options bag.
+   * @param opts.id - The id of the approval flow.
+   * @param opts.loadingText - The loading text that will be associated to the approval flow.
+   * @param opts.show - A flag to determine whether the approval should show to the user.
+   * @returns The object containing the approval flow id.
+   */
+  startFlow(opts: StartFlowOptions = {}): ApprovalFlowStartResult {
+    const id = opts.id ?? nanoid();
+    const loadingText = opts.loadingText ?? null;
+
+    this.update((draftState) => {
+      draftState.approvalFlows.push({ id, loadingText });
+    });
+
+    // By default, if nothing else is specified, we always show the approval.
+    if (opts.show !== false) {
+      this.#showApprovalRequest();
+    }
+
+    return { id, loadingText };
+  }
+
+  /**
+   * Ends the current approval flow.
+   *
+   * @param opts - Options bag.
+   * @param opts.id - The id of the approval flow that will be finished.
+   */
+  endFlow({ id }: EndFlowOptions) {
+    if (!this.state.approvalFlows.length) {
+      throw new NoApprovalFlowsError();
+    }
+
+    const currentFlow = this.state.approvalFlows.slice(-1)[0];
+
+    if (id !== currentFlow.id) {
+      throw new EndInvalidFlowError(
+        id,
+        this.state.approvalFlows.map((flow) => flow.id),
+      );
+    }
+
+    this.update((draftState) => {
+      draftState.approvalFlows.pop();
+    });
+  }
+
+  /**
+   * Sets the loading text for the approval flow.
+   *
+   * @param opts - Options bag.
+   * @param opts.id - The approval flow loading text that will be displayed.
+   * @param opts.loadingText - The loading text that will be associated to the approval flow.
+   */
+  setFlowLoadingText({ id, loadingText }: SetFlowLoadingTextOptions) {
+    const flowIndex = this.state.approvalFlows.findIndex(
+      (flow) => flow.id === id,
+    );
+
+    if (flowIndex === -1) {
+      throw new MissingApprovalFlowError(id);
+    }
+
+    this.update((draftState) => {
+      draftState.approvalFlows[flowIndex].loadingText = loadingText;
+    });
+  }
+
+  /**
+   * Show a success page.
+   *
+   * @param opts - Options bag.
+   * @param opts.message - The message text or components to display in the page.
+   * @param opts.header - The text or components to display in the header of the page.
+   * @param opts.flowToEnd - The ID of the approval flow to end once the success page is approved.
+   * @param opts.title - The title to display above the message. Shown by default but can be hidden with `null`.
+   * @param opts.icon - The icon to display in the page. Shown by default but can be hidden with `null`.
+   * @returns Empty object to support future additions.
+   */
+  async showSuccess(opts: SuccessOptions = {}): Promise<SuccessResult> {
+    await this.#result(APPROVAL_TYPE_RESULT_SUCCESS, opts, {
+      message: opts.message,
+      header: opts.header,
+      title: opts.title,
+      icon: opts.icon,
+    } as Record<string, Json>);
+
+    return {};
+  }
+
+  /**
+   * Show an error page.
+   *
+   * @param opts - Options bag.
+   * @param opts.message - The message text or components to display in the page.
+   * @param opts.header - The text or components to display in the header of the page.
+   * @param opts.flowToEnd - The ID of the approval flow to end once the error page is approved.
+   * @param opts.title - The title to display above the message. Shown by default but can be hidden with `null`.
+   * @param opts.icon - The icon to display in the page. Shown by default but can be hidden with `null`.
+   * @returns Empty object to support future additions.
+   */
+  async showError(opts: ErrorOptions = {}): Promise<ErrorResult> {
+    await this.#result(APPROVAL_TYPE_RESULT_ERROR, opts, {
+      error: opts.error,
+      header: opts.header,
+      title: opts.title,
+      icon: opts.icon,
+    } as Record<string, Json>);
+
+    return {};
   }
 
   /**
@@ -424,27 +833,42 @@ export class ApprovalController extends BaseControllerV2<
    * @param type - The type associated with the approval request.
    * @param id - The id of the approval request.
    * @param requestData - The request data associated with the approval request.
+   * @param requestState - The request state associated with the approval request.
+   * @param expectsResult - Whether the approval request expects a result object to be returned.
    * @returns The approval promise.
    */
-  private _add(
+  #add(
     origin: string,
     type: string,
     id: string = nanoid(),
     requestData?: Record<string, Json>,
-  ): Promise<unknown> {
-    this._validateAddParams(id, origin, type, requestData);
+    requestState?: Record<string, Json>,
+    expectsResult?: boolean,
+  ): Promise<unknown | AddResult> {
+    this.#validateAddParams(id, origin, type, requestData, requestState);
 
-    if (this._origins.get(origin)?.has(type)) {
-      throw ethErrors.rpc.resourceUnavailable(
+    if (
+      !this.#typesExcludedFromRateLimiting.includes(type) &&
+      this.hasRequest({ origin, type })
+    ) {
+      throw rpcErrors.resourceUnavailable(
         getAlreadyPendingMessage(origin, type),
       );
     }
 
     // add pending approval
     return new Promise((resolve, reject) => {
-      this._approvals.set(id, { resolve, reject });
-      this._addPendingApprovalOrigin(origin, type);
-      this._addToStore(id, origin, type, requestData);
+      this.#approvals.set(id, { resolve, reject });
+      this.#addPendingApprovalOrigin(origin, type);
+
+      this.#addToStore(
+        id,
+        origin,
+        type,
+        requestData,
+        requestState,
+        expectsResult,
+      );
     });
   }
 
@@ -455,17 +879,19 @@ export class ApprovalController extends BaseControllerV2<
    * @param origin - The origin of the approval request.
    * @param type - The type associated with the approval request.
    * @param requestData - The request data associated with the approval request.
+   * @param requestState - The request state associated with the approval request.
    */
-  private _validateAddParams(
+  #validateAddParams(
     id: string,
     origin: string,
     type: string,
     requestData?: Record<string, Json>,
+    requestState?: Record<string, Json>,
   ): void {
     let errorMessage = null;
     if (!id || typeof id !== 'string') {
       errorMessage = 'Must specify non-empty string id.';
-    } else if (this._approvals.has(id)) {
+    } else if (this.#approvals.has(id)) {
       errorMessage = `Approval request with id '${id}' already exists.`;
     } else if (!origin || typeof origin !== 'string') {
       errorMessage = 'Must specify non-empty string origin.';
@@ -476,10 +902,15 @@ export class ApprovalController extends BaseControllerV2<
       (typeof requestData !== 'object' || Array.isArray(requestData))
     ) {
       errorMessage = 'Request data must be a plain object if specified.';
+    } else if (
+      requestState &&
+      (typeof requestState !== 'object' || Array.isArray(requestState))
+    ) {
+      errorMessage = 'Request state must be a plain object if specified.';
     }
 
     if (errorMessage) {
-      throw ethErrors.rpc.internal(errorMessage);
+      throw rpcErrors.internal(errorMessage);
     }
   }
 
@@ -490,13 +921,16 @@ export class ApprovalController extends BaseControllerV2<
    * @param origin - The origin of the approval request.
    * @param type - The type associated with the approval request.
    */
-  private _addPendingApprovalOrigin(origin: string, type: string): void {
-    const originSet = this._origins.get(origin) || new Set();
-    originSet.add(type);
+  #addPendingApprovalOrigin(origin: string, type: string): void {
+    let originMap = this.#origins.get(origin);
 
-    if (!this._origins.has(origin)) {
-      this._origins.set(origin, originSet);
+    if (!originMap) {
+      originMap = new Map();
+      this.#origins.set(origin, originMap);
     }
+
+    const currentValue = originMap.get(type) || 0;
+    originMap.set(type, currentValue + 1);
   }
 
   /**
@@ -507,24 +941,30 @@ export class ApprovalController extends BaseControllerV2<
    * @param origin - The origin of the approval request.
    * @param type - The type associated with the approval request.
    * @param requestData - The request data associated with the approval request.
+   * @param requestState - The request state associated with the approval request.
+   * @param expectsResult - Whether the request expects a result object to be returned.
    */
-  private _addToStore(
+  #addToStore(
     id: string,
     origin: string,
     type: string,
     requestData?: Record<string, Json>,
+    requestState?: Record<string, Json>,
+    expectsResult?: boolean,
   ): void {
-    const approval: ApprovalRequest<Record<string, Json> | null> = {
+    const approval = {
       id,
       origin,
       type,
       time: Date.now(),
       requestData: requestData || null,
+      requestState: requestState || null,
+      expectsResult: expectsResult || false,
     };
 
     this.update((draftState) => {
-      // Typecast: ts(2589)
-      draftState.pendingApprovals[id] = approval as any;
+      draftState.pendingApprovals[id] = approval as never;
+
       draftState.pendingApprovalCount = Object.keys(
         draftState.pendingApprovals,
       ).length;
@@ -532,24 +972,30 @@ export class ApprovalController extends BaseControllerV2<
   }
 
   /**
-   * Deletes the approval with the given id. The approval promise must be
-   * resolved or reject before this method is called.
+   * Deletes the approval with the given id.
+   *
    * Deletion is an internal operation because approval state is solely
    * managed by this controller.
    *
    * @param id - The id of the approval request to be deleted.
    */
-  private _delete(id: string): void {
-    this._approvals.delete(id);
+  #delete(id: string): void {
+    if (!this.#approvals.has(id)) {
+      throw new ApprovalRequestNotFoundError(id);
+    }
 
-    // This method is only called after verifying that the approval with the
-    // specified id exists.
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    const { origin, type } = this.state.pendingApprovals[id]!;
+    this.#approvals.delete(id);
 
-    (this._origins.get(origin) as Set<string>).delete(type);
-    if (this._isEmptyOrigin(origin)) {
-      this._origins.delete(origin);
+    const { origin, type } = this.state.pendingApprovals[id];
+
+    const originMap = this.#origins.get(origin) as Map<string, number>;
+    const originTotalCount = this.getApprovalCount({ origin });
+    const originTypeCount = originMap.get(type) as number;
+
+    if (originTotalCount === 1) {
+      this.#origins.delete(origin);
+    } else {
+      originMap.set(type, originTypeCount - 1);
     }
 
     this.update((draftState) => {
@@ -560,33 +1006,39 @@ export class ApprovalController extends BaseControllerV2<
     });
   }
 
-  /**
-   * Gets the approval callbacks for the given id, deletes the entry, and then
-   * returns the callbacks for promise resolution.
-   * Throws an error if no approval is found for the given id.
-   *
-   * @param id - The id of the approval request.
-   * @returns The promise callbacks associated with the approval request.
-   */
-  private _deleteApprovalAndGetCallbacks(id: string): ApprovalCallbacks {
-    const callbacks = this._approvals.get(id);
+  #getCallbacks(id: string): ApprovalCallbacks {
+    const callbacks = this.#approvals.get(id);
+
     if (!callbacks) {
       throw new ApprovalRequestNotFoundError(id);
     }
 
-    this._delete(id);
     return callbacks;
   }
 
-  /**
-   * Checks whether there are any approvals associated with the given
-   * origin.
-   *
-   * @param origin - The origin to check.
-   * @returns True if the origin has no approvals, false otherwise.
-   */
-  private _isEmptyOrigin(origin: string): boolean {
-    return !this._origins.get(origin)?.size;
+  async #result(
+    type: string,
+    opts: ResultOptions,
+    requestData: Record<string, Json>,
+  ) {
+    try {
+      await this.addAndShowApprovalRequest({
+        origin: ORIGIN_METAMASK,
+        type,
+        requestData,
+      });
+    } catch (error) {
+      console.info('Failed to display result page', error);
+    } finally {
+      if (opts.flowToEnd) {
+        try {
+          this.endFlow({ id: opts.flowToEnd });
+        } catch (error) {
+          console.info('Failed to end flow', { id: opts.flowToEnd, error });
+        }
+      }
+    }
   }
 }
+
 export default ApprovalController;

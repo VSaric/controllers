@@ -1,11 +1,17 @@
-import { Json } from '@metamask/types';
+import type { NonEmptyArray } from '@metamask/controller-utils';
+import type { ActionConstraint, EventConstraint } from '@metamask/messenger';
+import type { Json } from '@metamask/utils';
 import { nanoid } from 'nanoid';
-import { NonEmptyArray } from '@metamask/controller-utils';
-import { CaveatConstraint } from './Caveat';
+
 // eslint-disable-next-line @typescript-eslint/no-unused-vars
-import type { PermissionController } from './PermissionController';
-// eslint-disable-next-line @typescript-eslint/no-unused-vars
-import type { Caveat } from './Caveat';
+import type { CaveatConstraint, Caveat } from './Caveat.js';
+import type {
+  // eslint-disable-next-line @typescript-eslint/no-unused-vars
+  PermissionController,
+  PermissionsRequest,
+  SideEffectMessenger,
+} from './PermissionController.js';
+import type { SubjectType } from './SubjectMetadataController.js';
 
 /**
  * The origin of a subject.
@@ -36,7 +42,6 @@ export type PermissionConstraint = {
    */
   readonly '@context'?: NonEmptyArray<string>;
 
-  // TODO:TS4.4 Make optional
   /**
    * The caveats of the permission.
    *
@@ -75,16 +80,14 @@ export type PermissionConstraint = {
  *
  * See the README for details.
  *
- * @template TargetKey - They key of the permission target that the permission
- * corresponds to.
+ * @template Name - The name of the permission that the target corresponds to.
  * @template AllowedCaveat - A union of the allowed {@link Caveat} types
  * for the permission.
  */
 export type ValidPermission<
-  TargetKey extends TargetName,
+  Name extends TargetName,
   AllowedCaveat extends CaveatConstraint,
 > = PermissionConstraint & {
-  // TODO:TS4.4 Make optional
   /**
    * The caveats of the permission.
    *
@@ -98,58 +101,8 @@ export type ValidPermission<
    * A pointer to the resource that possession of the capability grants
    * access to, for example a JSON-RPC method or endowment.
    */
-  readonly parentCapability: ExtractPermissionTargetNames<TargetKey>;
+  readonly parentCapability: Name;
 };
-
-/**
- * A utility type for ensuring that the given permission target name conforms to
- * our naming conventions.
- *
- * See the README for the distinction between target names and keys.
- */
-type ValidTargetName<Name extends string> = Name extends `${string}*`
-  ? never
-  : Name extends `${string}_`
-  ? never
-  : Name;
-
-/**
- * A utility type for extracting permission target names from a union of target
- * keys.
- *
- * See the README for the distinction between target names and keys.
- *
- * @template Key - The target key type to extract target names from.
- */
-export type ExtractPermissionTargetNames<Key extends string> = ValidTargetName<
-  Key extends `${infer Base}_*` ? `${Base}_${string}` : Key
->;
-
-/**
- * Extracts the permission key of a particular name from a union of keys.
- * An internal utility type used in {@link ExtractPermissionTargetKey}.
- *
- * @template Key - The target key type to extract from.
- * @template Name - The name whose key to extract.
- */
-type KeyOfTargetName<
-  Key extends string,
-  Name extends string,
-> = Name extends ExtractPermissionTargetNames<Key> ? Key : never;
-
-/**
- * A utility type for finding the permission target key corresponding to a
- * target name. In a way, the inverse of {@link ExtractPermissionTargetNames}.
- *
- * See the README for the distinction between target names and keys.
- *
- * @template Key - The target key type to extract from.
- * @template Name - The name whose key to extract.
- */
-export type ExtractPermissionTargetKey<
-  Key extends string,
-  Name extends string,
-> = Key extends Name ? Key : Extract<Key, KeyOfTargetName<Key, Name>>;
 
 /**
  * Internal utility for extracting the members types of an array. The type
@@ -160,9 +113,9 @@ export type ExtractPermissionTargetKey<
  */
 type ExtractArrayMembers<ArrayType> = ArrayType extends []
   ? never
-  : ArrayType extends any[] | readonly any[]
-  ? ArrayType[number]
-  : never;
+  : ArrayType extends unknown[] | readonly unknown[]
+    ? ArrayType[number]
+    : never;
 
 /**
  * A utility type for extracting the allowed caveat types for a particular
@@ -249,22 +202,23 @@ export type RequestedPermissions = Record<TargetName, RequestedPermission>;
  */
 type RestrictedMethodContext = Readonly<{
   origin: OriginString;
-  [key: string]: any;
+  [key: string]: unknown;
 }>;
 
-export type RestrictedMethodParameters = Json[] | Record<string, Json> | void;
+export type RestrictedMethodParameters = Json[] | Record<string, Json>;
 
 /**
  * The arguments passed to a restricted method implementation.
  *
  * @template Params - The JSON-RPC parameters of the restricted method.
  */
-export type RestrictedMethodOptions<Params extends RestrictedMethodParameters> =
-  {
-    method: TargetName;
-    params?: Params;
-    context: RestrictedMethodContext;
-  };
+export type RestrictedMethodOptions<
+  Params extends RestrictedMethodParameters | null,
+> = {
+  method: TargetName;
+  params?: Params;
+  context: RestrictedMethodContext;
+};
 
 /**
  * A synchronous restricted method implementation.
@@ -302,7 +256,10 @@ export type RestrictedMethod<
   | AsyncRestrictedMethod<Params, Result>;
 
 export type ValidRestrictedMethod<
-  MethodImplementation extends RestrictedMethod<any, any>,
+  MethodImplementation extends RestrictedMethod<
+    RestrictedMethodParameters,
+    Json
+  >,
 > = MethodImplementation extends (args: infer Options) => Json | Promise<Json>
   ? Options extends RestrictedMethodOptions<RestrictedMethodParameters>
     ? MethodImplementation
@@ -350,20 +307,40 @@ export type PermissionValidatorConstraint = (
 ) => void;
 
 /**
- * A utility type for ensuring that the given permission target key conforms to
- * our naming conventions.
- *
- * See the README for the distinction between target names and keys.
- *
- * @template Key - The target key string to apply the constraint to.
+ * The parameters passed to the side-effect function.
  */
-type ValidTargetKey<Key extends string> = Key extends `${string}_*`
-  ? Key
-  : Key extends `${string}_`
-  ? never
-  : Key extends `${string}*`
-  ? never
-  : Key;
+export type SideEffectParams<
+  Actions extends ActionConstraint,
+  Events extends EventConstraint,
+> = {
+  requestData: PermissionsRequest;
+  messenger: SideEffectMessenger<Actions, Events>;
+};
+
+/**
+ * A function that will execute actions as a permission side-effect.
+ */
+export type SideEffectHandler<
+  Actions extends ActionConstraint,
+  Events extends EventConstraint,
+> = (params: SideEffectParams<Actions, Events>) => Promise<unknown>;
+
+/**
+ * The permissions side effects.
+ */
+export type PermissionSideEffect<
+  Actions extends ActionConstraint,
+  Events extends EventConstraint,
+> = {
+  /**
+   * A method triggered when the permission is accepted by the user
+   */
+  onPermitted: SideEffectHandler<Actions, Events>;
+  /**
+   * A method triggered if a `onPermitted` method rejected.
+   */
+  onFailure?: SideEffectHandler<Actions, Events>;
+};
 
 /**
  * The different possible types of permissions.
@@ -399,12 +376,9 @@ type PermissionSpecificationBase<Type extends PermissionType> = {
   permissionType: Type;
 
   /**
-   * The target resource of the permission. The shape of this string depends on
-   * the permission type. For example, a restricted method target key will
-   * consist of either a complete method name or the prefix of a namespaced
-   * method, e.g. `wallet_snap_*`.
+   * The name of the target resource of the permission.
    */
-  targetKey: string;
+  targetName: string;
 
   /**
    * An array of the caveat types that may be added to instances of this
@@ -422,16 +396,38 @@ type PermissionSpecificationBase<Type extends PermissionType> = {
    * used, and the validator function (if specified) will be called on newly
    * constructed permissions.
    */
+  // TODO: Replace `any` with type
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
   factory?: PermissionFactory<any, Record<string, unknown>>;
 
   /**
    * The validator function used to validate permissions of the associated type
-   * whenever they are mutated. The only way a permission can be legally mutated
-   * is when its caveats are modified by the permission controller.
+   * whenever they are granted or their caveat arrays are mutated.
+   *
+   * Permission validators are **not** invoked when a caveat is mutated, provided
+   * the caveat array has not changed. For this reason, permission validators
+   * **must not** be used to validate caveats. To validate caveats, use the
+   * corresponding caveat specification property.
    *
    * The validator should throw an appropriate JSON-RPC error if validation fails.
    */
   validator?: PermissionValidatorConstraint;
+
+  /**
+   * The side-effect triggered by the {@link PermissionController} once the user approved it.
+   * The side-effect can only be an action allowed to be called inside the {@link PermissionController}.
+   *
+   * If the side-effect action fails, the permission that triggered it is revoked.
+   */
+  sideEffect?: PermissionSideEffect<ActionConstraint, EventConstraint>;
+
+  /**
+   * The Permission may be available to only a subset of the subject types. If so, specify the subject types as an array.
+   * If a subject with a type not in this array tries to request the permission, the call will fail.
+   *
+   * Leaving this as undefined uses default behaviour where the permission is available to request for all subject types.
+   */
+  subjectTypes?: readonly SubjectType[];
 };
 
 /**
@@ -447,7 +443,9 @@ export type RestrictedMethodSpecificationConstraint =
      * The implementation of the restricted method that the permission
      * corresponds to.
      */
-    methodImplementation: RestrictedMethod<any, any>;
+    // TODO: Replace `any` with type
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    methodImplementation: RestrictedMethod<any, Json>;
   };
 
 /**
@@ -465,7 +463,7 @@ export type EndowmentSpecificationConstraint =
      * permission is invoked, after which the host can apply the endowments to
      * the requesting subject in the intended manner.
      */
-    endowmentGetter: EndowmentGetter<any>;
+    endowmentGetter: EndowmentGetter<Json>;
   };
 
 /**
@@ -486,15 +484,19 @@ export type PermissionSpecificationConstraint =
  * Options for {@link PermissionSpecificationBuilder} functions.
  */
 type PermissionSpecificationBuilderOptions<
-  FactoryHooks extends Record<string, unknown>,
   MethodHooks extends Record<string, unknown>,
-  ValidatorHooks extends Record<string, unknown>,
+  SpecMessenger = unknown,
 > = {
-  targetKey?: string;
+  targetName?: string;
   allowedCaveats?: Readonly<NonEmptyArray<string>> | null;
-  factoryHooks?: FactoryHooks;
   methodHooks?: MethodHooks;
-  validatorHooks?: ValidatorHooks;
+  /**
+   * A messenger scoped to this permission specification. The messenger is
+   * expected to have exactly the actions declared by the spec's `actionNames`
+   * delegated to it; {@link createRestrictedMethodMessenger} is the canonical
+   * way to construct it.
+   */
+  messenger?: SpecMessenger;
 };
 
 /**
@@ -505,35 +507,22 @@ type PermissionSpecificationBuilderOptions<
  */
 export type PermissionSpecificationBuilder<
   Type extends PermissionType,
-  Options extends PermissionSpecificationBuilderOptions<any, any, any>,
+  Options extends PermissionSpecificationBuilderOptions<
+    Record<string, unknown>
+  >,
   Specification extends PermissionSpecificationConstraint & {
     permissionType: Type;
   },
 > = (options: Options) => Specification;
 
-/**
- * A restricted method permission export object, containing the
- * {@link PermissionSpecificationBuilder} function and "hook name" objects.
- */
-export type PermissionSpecificationBuilderExportConstraint = {
-  targetKey: string;
-  specificationBuilder: PermissionSpecificationBuilder<
-    PermissionType,
-    PermissionSpecificationBuilderOptions<any, any, any>,
-    PermissionSpecificationConstraint
-  >;
-  factoryHookNames?: Record<string, true>;
-  methodHookNames?: Record<string, true>;
-  validatorHookNames?: Record<string, true>;
-};
-
 type ValidRestrictedMethodSpecification<
   Specification extends RestrictedMethodSpecificationConstraint,
-> = Specification['methodImplementation'] extends ValidRestrictedMethod<
-  Specification['methodImplementation']
->
-  ? Specification
-  : never;
+> =
+  Specification['methodImplementation'] extends ValidRestrictedMethod<
+    Specification['methodImplementation']
+  >
+    ? Specification
+    : never;
 
 /**
  * Constraint for {@link PermissionSpecificationConstraint} objects that
@@ -543,16 +532,14 @@ type ValidRestrictedMethodSpecification<
  */
 export type ValidPermissionSpecification<
   Specification extends PermissionSpecificationConstraint,
-> = Specification['targetKey'] extends ValidTargetKey<
-  Specification['targetKey']
->
+> = Specification['targetName'] extends TargetName
   ? Specification['permissionType'] extends PermissionType.Endowment
     ? Specification
     : Specification['permissionType'] extends PermissionType.RestrictedMethod
-    ? ValidRestrictedMethodSpecification<
-        Extract<Specification, RestrictedMethodSpecificationConstraint>
-      >
-    : never
+      ? ValidRestrictedMethodSpecification<
+          Extract<Specification, RestrictedMethodSpecificationConstraint>
+        >
+      : never
   : never;
 
 /**
@@ -585,8 +572,8 @@ export function hasSpecificationType<
 export type PermissionSpecificationMap<
   Specification extends PermissionSpecificationConstraint,
 > = {
-  [TargetKey in Specification['targetKey']]: Specification extends {
-    targetKey: TargetKey;
+  [Name in Specification['targetName']]: Specification extends {
+    targetName: Name;
   }
     ? Specification
     : never;
@@ -597,13 +584,13 @@ export type PermissionSpecificationMap<
  * permission specifications.
  *
  * @template Specification - The specification union type to extract from.
- * @template TargetKey - The `targetKey` of the specification to extract.
+ * @template Name - The `targetName` of the specification to extract.
  */
 export type ExtractPermissionSpecification<
   Specification extends PermissionSpecificationConstraint,
-  TargetKey extends Specification['targetKey'],
+  Name extends Specification['targetName'],
 > = Specification extends {
-  targetKey: TargetKey;
+  targetName: Name;
 }
   ? Specification
   : never;

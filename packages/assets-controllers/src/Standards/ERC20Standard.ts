@@ -1,15 +1,16 @@
+import { bytesToUtf8 } from '@ethereumjs/util';
 import { Contract } from '@ethersproject/contracts';
-import { abiERC20 } from '@metamask/metamask-eth-abis';
-import { BN, toUtf8 } from 'ethereumjs-util';
+import type { Web3Provider } from '@ethersproject/providers';
 import { decodeSingle } from '@metamask/abi-utils';
-
-import { Web3Provider } from '@ethersproject/providers';
 import { ERC20 } from '@metamask/controller-utils';
-import { assertIsStrictHexString } from '@metamask/utils';
-import { ethersBigNumberToBN } from '../assetsUtil';
+import { abiERC20 } from '@metamask/metamask-eth-abis';
+import { assertIsStrictHexString, hexToBytes } from '@metamask/utils';
+import type BN from 'bn.js';
+
+import { ethersBigNumberToBN } from '../assetsUtil.js';
 
 export class ERC20Standard {
-  private provider: Web3Provider;
+  private readonly provider: Web3Provider;
 
   constructor(provider: Web3Provider) {
     this.provider = provider;
@@ -39,10 +40,36 @@ export class ERC20Standard {
     try {
       const decimals = await contract.decimals();
       return decimals.toString();
-    } catch (err: any) {
+    } catch (err) {
       // Mirror previous implementation
-      if (err.message.includes('call revert exception')) {
+      if (
+        err instanceof Error &&
+        err.message.includes('call revert exception')
+      ) {
         throw new Error('Failed to parse token decimals');
+      }
+      throw err;
+    }
+  }
+
+  /**
+   * Query for the name for a given ERC20 asset.
+   *
+   * @param address - ERC20 asset contract string.
+   * @returns Promise resolving to the 'name'.
+   */
+  async getTokenName(address: string): Promise<string> {
+    const contract = new Contract(address, abiERC20, this.provider);
+    try {
+      const name = await contract.name();
+      return name.toString();
+    } catch (err) {
+      // Mirror previous implementation
+      if (
+        err instanceof Error &&
+        err.message.includes('call revert exception')
+      ) {
+        throw new Error('Failed to parse token name');
       }
       throw err;
     }
@@ -71,7 +98,15 @@ export class ERC20Standard {
 
     // Parse as bytes - treat empty string as failure
     try {
-      const utf8 = toUtf8(result);
+      // Not done in bytesToUtf8 in ethereumjs/util.
+      const regexPreceedingAndTrailingZeroes = /^(00)+|(00)+$/gu;
+
+      const resultTrimmed = result?.replace(
+        regexPreceedingAndTrailingZeroes,
+        '',
+      );
+
+      const utf8 = bytesToUtf8(hexToBytes(resultTrimmed));
       if (utf8.length > 0) {
         return utf8;
       }
@@ -98,14 +133,11 @@ export class ERC20Standard {
     decimals: string | undefined;
     balance: BN | undefined;
   }> {
-    const [decimals, symbol] = await Promise.all([
+    const [decimals, symbol, balance] = await Promise.all([
       this.getTokenDecimals(address),
       this.getTokenSymbol(address),
+      userAddress ? this.getBalanceOf(address, userAddress) : undefined,
     ]);
-    let balance;
-    if (userAddress) {
-      balance = await this.getBalanceOf(address, userAddress);
-    }
     return {
       decimals,
       symbol,

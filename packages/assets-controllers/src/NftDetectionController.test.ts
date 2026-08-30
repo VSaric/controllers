@@ -1,735 +1,1403 @@
-import * as sinon from 'sinon';
-import nock from 'nock';
-import { ControllerMessenger } from '@metamask/base-controller';
+import type { AccountsController } from '@metamask/accounts-controller';
 import {
-  NetworkController,
-  NetworkControllerMessenger,
+  NFT_API_BASE_URL,
+  ChainId,
+  InfuraNetworkType,
+} from '@metamask/controller-utils';
+import { MOCK_ANY_NAMESPACE, Messenger } from '@metamask/messenger';
+import type {
+  MessengerActions,
+  MessengerEvents,
+  MockAnyNamespace,
+} from '@metamask/messenger';
+import {
+  getDefaultNetworkControllerState,
+  NetworkClientType,
 } from '@metamask/network-controller';
-import { PreferencesController } from '@metamask/preferences-controller';
-import { OPENSEA_PROXY_URL } from '@metamask/controller-utils';
-import { NftController } from './NftController';
-import { AssetsContractController } from './AssetsContractController';
-import { NftDetectionController } from './NftDetectionController';
+import type {
+  NetworkClient,
+  NetworkClientConfiguration,
+  NetworkClientId,
+  NetworkController,
+  NetworkState,
+} from '@metamask/network-controller';
+import { getDefaultPreferencesState } from '@metamask/preferences-controller';
+import type { PreferencesState } from '@metamask/preferences-controller';
+import nock from 'nock';
 
-const DEFAULT_INTERVAL = 180000;
-const MAINNET = 'mainnet';
-const ROPSTEN = 'ropsten';
+import { FakeBlockTracker } from '../../../tests/fake-block-tracker.js';
+import { FakeProvider } from '../../../tests/fake-provider.js';
+import { jestAdvanceTime } from '../../../tests/helpers.js';
+import { createMockInternalAccount } from '../../accounts-controller/tests/mocks.js';
+import {
+  buildMockFindNetworkClientIdByChainId,
+  buildMockGetNetworkClientById,
+} from '../../network-controller/tests/helpers.js';
+import { Source } from './constants.js';
+import { getDefaultNftControllerState } from './NftController.js';
+import {
+  NftDetectionController,
+  BlockaidResultType,
+} from './NftDetectionController.js';
+import type { NftDetectionControllerMessenger } from './NftDetectionController.js';
+
+type AllActions = MessengerActions<NftDetectionControllerMessenger>;
+
+type AllEvents = MessengerEvents<NftDetectionControllerMessenger>;
+
+type RootMessenger = Messenger<MockAnyNamespace, AllActions, AllEvents>;
+
+const controllerName = 'NftDetectionController' as const;
+
+const defaultSelectedAccount = createMockInternalAccount();
 
 describe('NftDetectionController', () => {
-  let nftDetection: NftDetectionController;
-  let preferences: PreferencesController;
-  let nftController: NftController;
-  let assetsContract: AssetsContractController;
-  let messenger: NetworkControllerMessenger;
-
-  const getOpenSeaApiKeyStub = jest.fn();
-  beforeAll(() => {
-    nock.disableNetConnect();
-  });
-
-  afterAll(() => {
-    nock.enableNetConnect();
-  });
-
   beforeEach(async () => {
-    messenger = new ControllerMessenger().getRestricted({
-      name: 'NetworkController',
-      allowedEvents: ['NetworkController:stateChange'],
-      allowedActions: [],
-    });
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
 
-    new NetworkController({
-      messenger,
-      infuraProjectId: 'potato',
-    });
-    preferences = new PreferencesController();
-    assetsContract = new AssetsContractController({
-      onPreferencesStateChange: (listener) => preferences.subscribe(listener),
-      onNetworkStateChange: (listener) =>
-        messenger.subscribe('NetworkController:stateChange', listener),
-    });
-
-    nftController = new NftController({
-      onPreferencesStateChange: (listener) => preferences.subscribe(listener),
-      onNetworkStateChange: (listener) =>
-        messenger.subscribe('NetworkController:stateChange', listener),
-      getERC721AssetName:
-        assetsContract.getERC721AssetName.bind(assetsContract),
-      getERC721AssetSymbol:
-        assetsContract.getERC721AssetSymbol.bind(assetsContract),
-      getERC721TokenURI: assetsContract.getERC721TokenURI.bind(assetsContract),
-      getERC721OwnerOf: assetsContract.getERC721OwnerOf.bind(assetsContract),
-      getERC1155BalanceOf:
-        assetsContract.getERC1155BalanceOf.bind(assetsContract),
-      getERC1155TokenURI:
-        assetsContract.getERC1155TokenURI.bind(assetsContract),
-      onNftAdded: jest.fn(),
-    });
-
-    nftDetection = new NftDetectionController({
-      onNftsStateChange: (listener) => nftController.subscribe(listener),
-      onPreferencesStateChange: (listener) => preferences.subscribe(listener),
-      onNetworkStateChange: (listener) =>
-        messenger.subscribe('NetworkController:stateChange', listener),
-      getOpenSeaApiKey: getOpenSeaApiKeyStub,
-      addNft: nftController.addNft.bind(nftController),
-      getNftState: () => nftController.state,
-    });
-
-    nftController.configure({ chainId: '1', selectedAddress: '0x1' });
-    preferences.setOpenSeaEnabled(true);
-    preferences.setUseNftDetection(true);
-
-    nock(OPENSEA_PROXY_URL)
-      .get(`/assets?owner=0x2&offset=0&limit=50`)
+    nock(NFT_API_BASE_URL)
+      .persist()
+      .get(
+        `/users/0x1/tokens?chainIds=1&limit=50&includeTopBid=true&continuation=`,
+      )
       .reply(200, {
-        assets: [
+        tokens: [
           {
-            asset_contract: {
-              address: '0x1d963688fe2209a98db35c67a041524822cf04ff',
-              schema_name: 'ERC721',
+            token: {
+              chainId: 1,
+              contract: '0xCE7ec4B2DfB30eB6c0BB5656D33aAd6BFb4001Fc',
+              tokenId: '2577',
+              kind: 'erc721',
+              name: 'Remilio 632',
+              image: 'https://imgtest',
+              imageSmall: 'https://imgSmall',
+              imageLarge: 'https://imglarge',
+              metadata: {
+                imageOriginal: 'https://remilio.org/remilio/632.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'https://remilio.org/remilio/json/632',
+              },
+              description:
+                "Redacted Remilio Babies is a collection of 10,000 neochibi pfpNFT's expanding the Milady Maker paradigm with the introduction of young J.I.T. energy and schizophrenic reactionary aesthetics. We are #REMILIONAIREs.",
+              rarityScore: 343.443,
+              rarityRank: 8872,
+              supply: '1',
+              isSpam: false,
             },
-            collection: {
-              name: 'Collection 2577',
-              image_url: 'url',
+          },
+          {
+            token: {
+              chainId: 1,
+              contract: '0x0B0fa4fF58D28A88d63235bd0756EDca69e49e6d',
+              kind: 'erc721',
+              name: 'ID 2578',
+              description: 'Description 2578',
+              image: 'https://imgtest',
+              imageSmall: 'https://imgSmall',
+              imageLarge: 'https://imglarge',
+              tokenId: '2578',
+              metadata: {
+                imageOriginal: 'https://remilio.org/remilio/632.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'https://remilio.org/remilio/json/632',
+              },
+              rarityScore: 343.443,
+              rarityRank: 8872,
+              supply: '1',
+              isSpam: false,
             },
-            description: 'Description 2577',
-            image_original_url: 'image/2577.png',
-            name: 'ID 2577',
-            token_id: '2577',
+          },
+          {
+            token: {
+              chainId: 1,
+              contract: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
+              kind: 'erc721',
+              name: 'ID 2574',
+              description: 'Description 2574',
+              image: 'image/2574.png',
+              tokenId: '2574',
+              metadata: {
+                imageOriginal: 'imageOriginal/2574.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+            },
           },
         ],
       })
-      .get(`/assets?owner=0x2&offset=50&limit=50`)
+      .get(
+        `/users/0x1/tokens?chainIds=1&chainIds=59144&limit=50&includeTopBid=true&continuation=`,
+      )
       .reply(200, {
-        assets: [],
-      })
-      .persist();
-
-    nock(OPENSEA_PROXY_URL)
-      .get(`/asset_contract/0x1d963688FE2209A98dB35C67A041524822Cf04ff`)
-      .reply(200, {
-        description: 'Description',
-        image_url: 'url',
-        name: 'Name',
-        symbol: 'FOO',
-        total_supply: 0,
-        collection: {
-          image_url: 'url',
-          name: 'Name',
-        },
-      })
-      .get(`/asset_contract/0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD`)
-      .reply(200, {
-        description: 'Description HH',
-        symbol: 'HH',
-        total_supply: 10,
-        collection: {
-          image_url: 'url HH',
-          name: 'Name HH',
-        },
-      })
-      .get(`/asset_contract/0xCE7ec4B2DfB30eB6c0BB5656D33aAd6BFb4001Fc`)
-      .replyWithError(new Error('Failed to fetch'))
-      .get(`/asset_contract/0x0B0fa4fF58D28A88d63235bd0756EDca69e49e6d`)
-      .replyWithError(new Error('Failed to fetch'))
-      .get(`/assets?owner=0x1&offset=0&limit=50`)
-      .reply(200, {
-        assets: [
+        tokens: [
           {
-            asset_contract: {
-              address: '0xCE7ec4B2DfB30eB6c0BB5656D33aAd6BFb4001Fc',
-              schema_name: 'ERC721',
+            token: {
+              chainId: 59144,
+              contract: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1e5',
+              kind: 'erc721',
+              name: 'ID 2',
+              description: 'Description 2',
+              image: 'image/2.png',
+              tokenId: '2',
+              metadata: {
+                imageOriginal: 'imageOriginal/2.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
             },
-            collection: {
-              name: 'Collection 2577',
-              image_url: 'url',
-            },
-            description: 'Description 2577',
-            image_url: 'image/2577.png',
-            name: 'ID 2577',
-            token_id: '2577',
           },
           {
-            asset_contract: {
-              address: '0x0B0fa4fF58D28A88d63235bd0756EDca69e49e6d',
-              schema_name: 'ERC721',
+            token: {
+              chainId: 1,
+              contract: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
+              kind: 'erc721',
+              name: 'ID 2574',
+              description: 'Description 2574',
+              image: 'image/2574.png',
+              tokenId: '2574',
+              metadata: {
+                imageOriginal: 'imageOriginal/2574.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
             },
-            collection: {
-              name: 'Collection 2577',
-              image_url: 'url',
-            },
-            description: 'Description 2578',
-            image_url: 'image/2578.png',
-            name: 'ID 2578',
-            token_id: '2578',
-          },
-          {
-            asset_contract: {
-              address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-              schema_name: 'ERC721',
-            },
-            collection: {
-              name: 'Collection 2574',
-              image_url: 'url',
-            },
-            description: 'Description 2574',
-            image_url: 'image/2574.png',
-            name: 'ID 2574',
-            token_id: '2574',
           },
         ],
       })
-      .get(`/assets?owner=0x1&offset=50&limit=50`)
+      .get(
+        `/users/0x9/tokens?chainIds=1&limit=50&includeTopBid=true&continuation=`,
+      )
       .reply(200, {
-        assets: [],
-      })
-      .get(`/assets?owner=0x9&offset=0&limit=50`)
-      .delay(800)
-      .reply(200, {
-        assets: [
+        tokens: [
           {
-            asset_contract: {
-              address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-              schema_name: 'ERC721',
+            token: {
+              chainId: 1,
+              contract: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
+              kind: 'erc721',
+              name: 'ID 2574',
+              description: 'Description 2574',
+              image: 'image/2574.png',
+              tokenId: '2574',
+              metadata: {
+                imageOriginal: 'imageOriginal/2574.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
             },
-            collection: {
-              name: 'Collection 2574',
-              image_url: 'url',
-            },
-            description: 'Description 2574',
-            image_url: 'image/2574.png',
-            name: 'ID 2574',
-            token_id: '2574',
           },
         ],
       })
-      .get(`/assets?owner=0x9&offset=50&limit=50`)
+      .get(
+        `/users/0x123/tokens?chainIds=1&limit=50&includeTopBid=true&continuation=`,
+      )
       .reply(200, {
-        assets: [],
+        tokens: [
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtest1',
+              kind: 'erc721',
+              name: 'ID 2574',
+              description: 'Description 2574',
+              image: 'image/2574.png',
+              tokenId: '2574',
+              metadata: {
+                imageOriginal: 'imageOriginal/2574.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+              collection: {
+                id: '0xtest1',
+              },
+            },
+            blockaidResult: {
+              result_type: BlockaidResultType.Benign,
+            },
+          },
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtest2',
+              kind: 'erc721',
+              name: 'ID 2575',
+              description: 'Description 2575',
+              image: 'image/2575.png',
+              tokenId: '2575',
+              metadata: {
+                imageOriginal: 'imageOriginal/2575.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+              collection: {
+                id: '0xtest2',
+              },
+            },
+            blockaidResult: {
+              result_type: BlockaidResultType.Benign,
+            },
+          },
+        ],
+      })
+      .get(
+        `/users/0x12345/tokens?chainIds=1&limit=50&includeTopBid=true&continuation=`,
+      )
+      .reply(200, {
+        tokens: [
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtestCollection1',
+              kind: 'erc721',
+              name: 'ID 1',
+              description: 'Description 1',
+              image: 'image/1.png',
+              tokenId: '1',
+              metadata: {
+                imageOriginal: 'imageOriginal/1.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+              collection: {
+                id: '0xtestCollection1',
+              },
+            },
+            blockaidResult: {
+              result_type: BlockaidResultType.Benign,
+            },
+          },
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtestCollection2',
+              kind: 'erc721',
+              name: 'ID 2',
+              description: 'Description 2',
+              image: 'image/2.png',
+              tokenId: '2',
+              metadata: {
+                imageOriginal: 'imageOriginal/2.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+              collection: {
+                id: '0xtestCollection2',
+              },
+            },
+          },
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtestCollection3',
+              kind: 'erc721',
+              name: 'ID 3',
+              description: 'Description 3',
+              image: 'image/3.png',
+              tokenId: '3',
+              metadata: {
+                imageOriginal: 'imageOriginal/3.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+            },
+            blockaidResult: {
+              result_type: BlockaidResultType.Malicious,
+            },
+          },
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtestCollection4',
+              kind: 'erc721',
+              name: 'ID 4',
+              description: 'Description 4',
+              image: 'image/4.png',
+              tokenId: '4',
+              metadata: {
+                imageOriginal: 'imageOriginal/4.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: true,
+            },
+            blockaidResult: {
+              result_type: BlockaidResultType.Benign,
+            },
+          },
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtestCollection5',
+              kind: 'erc721',
+              name: 'ID 5',
+              description: 'Description 5',
+              image: 'image/5.png',
+              tokenId: '5',
+              metadata: {
+                imageOriginal: 'imageOriginal/5.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: true,
+            },
+            blockaidResult: {
+              result_type: BlockaidResultType.Malicious,
+            },
+          },
+        ],
       });
   });
 
   afterEach(() => {
-    nock.cleanAll();
-    sinon.restore();
+    jest.useRealTimers();
   });
 
-  it('should set default config', () => {
-    preferences.setUseNftDetection(false);
-    expect(nftDetection.config).toStrictEqual({
-      interval: DEFAULT_INTERVAL,
-      networkType: 'mainnet',
-      chainId: '1',
-      selectedAddress: '',
-      disabled: true,
-    });
+  it('should call detect NFTs on mainnet', async () => {
+    const mockGetSelectedAccount = jest
+      .fn()
+      .mockReturnValue(defaultSelectedAccount);
+    await withController(
+      {
+        options: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        const mockNfts = jest
+          .spyOn(controller, 'detectNfts')
+          .mockResolvedValue();
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+
+        // call detectNfts
+        await controller.detectNfts(['0x1']);
+        expect(mockNfts).toHaveBeenCalledTimes(1);
+
+        await jestAdvanceTime({
+          duration: 10,
+        });
+
+        expect(mockNfts).toHaveBeenCalledTimes(1);
+      },
+    );
   });
 
-  it('should poll and detect NFTs on interval while on mainnet', async () => {
-    await new Promise((resolve) => {
-      const mockNfts = sinon.stub(
-        NftDetectionController.prototype,
-        'detectNfts',
-      );
-      const nftsDetectionController = new NftDetectionController(
-        {
-          onNftsStateChange: (listener) => nftController.subscribe(listener),
-          onPreferencesStateChange: (listener) =>
-            preferences.subscribe(listener),
-          onNetworkStateChange: (listener) =>
-            messenger.subscribe('NetworkController:stateChange', listener),
-          getOpenSeaApiKey: () => nftController.openSeaApiKey,
-          addNft: nftController.addNft.bind(nftController),
-          getNftState: () => nftController.state,
+  it('should detect mainnet truthy', async () => {
+    await withController(
+      {
+        mockNetworkState: {
+          selectedNetworkClientId: 'mainnet',
         },
-        { interval: 10 },
-      );
-      nftsDetectionController.configure({ disabled: false });
-      nftsDetectionController.start();
-      expect(mockNfts.calledOnce).toBe(true);
-      setTimeout(() => {
-        expect(mockNfts.calledTwice).toBe(true);
-        resolve('');
-      }, 15);
-    });
-  });
-
-  it('should detect mainnet correctly', () => {
-    nftDetection.configure({ networkType: MAINNET });
-    expect(nftDetection.isMainnet()).toStrictEqual(true);
-    nftDetection.configure({ networkType: ROPSTEN });
-    expect(nftDetection.isMainnet()).toStrictEqual(false);
-  });
-
-  it('should not autodetect while not on mainnet', async () => {
-    await new Promise((resolve) => {
-      const mockNfts = sinon.stub(
-        NftDetectionController.prototype,
-        'detectNfts',
-      );
-      new NftDetectionController(
-        {
-          onNftsStateChange: (listener) => nftController.subscribe(listener),
-          onPreferencesStateChange: (listener) =>
-            preferences.subscribe(listener),
-          onNetworkStateChange: (listener) =>
-            messenger.subscribe('NetworkController:stateChange', listener),
-          getOpenSeaApiKey: () => nftController.openSeaApiKey,
-          addNft: nftController.addNft.bind(nftController),
-          getNftState: () => nftController.state,
+        mockPreferencesState: {
+          selectedAddress: '',
         },
-        { interval: 10, networkType: ROPSTEN },
-      );
-      expect(mockNfts.called).toBe(false);
-      resolve('');
-    });
+      },
+      ({ controller }) => {
+        expect(controller.isMainnet()).toBe(true);
+      },
+    );
   });
 
-  it('should detect and add NFTs correctly', async () => {
+  it('should detect NFTs on Linea mainnet', async () => {
     const selectedAddress = '0x1';
-
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress,
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
     });
+    const mockGetSelectedAccount = jest.fn().mockReturnValue(selectedAccount);
 
-    nftController.configure({
-      networkType: MAINNET,
-      selectedAddress,
-    });
-    const { chainId } = nftDetection.config;
-
-    await nftDetection.detectNfts();
-
-    const nfts = nftController.state.allNfts[selectedAddress][chainId];
-    expect(nfts).toStrictEqual([
+    await withController(
       {
-        address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-        description: 'Description 2574',
-        image: 'image/2574.png',
-        name: 'ID 2574',
-        tokenId: '2574',
-        standard: 'ERC721',
-        favorite: false,
-        isCurrentlyOwned: true,
+        mockNetworkState: {
+          selectedNetworkClientId: InfuraNetworkType['linea-mainnet'],
+        },
+        mockGetSelectedAccount,
       },
-    ]);
+      async ({ controller, controllerEvents }) => {
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+          selectedAddress,
+        });
+        // nock
+        const mockApiCall = nock(NFT_API_BASE_URL)
+          .get(`/users/${selectedAddress}/tokens`)
+          .query({
+            continuation: '',
+            limit: '50',
+            chainIds: '59144',
+            includeTopBid: true,
+          })
+          .reply(200, {
+            tokens: [],
+          });
+
+        // call detectNfts
+        await controller.detectNfts(['0xe708']);
+
+        expect(mockApiCall.isDone()).toBe(true);
+      },
+    );
   });
 
-  it('should detect, add NFTs and do nor remove not detected NFTs correctly', async () => {
+  it('should detect mainnet falsy', async () => {
+    await withController(
+      {
+        mockNetworkState: {
+          selectedNetworkClientId: 'goerli',
+        },
+        mockPreferencesState: {
+          selectedAddress: '',
+        },
+      },
+      ({ controller }) => {
+        expect(controller.isMainnet()).toBe(false);
+      },
+    );
+  });
+
+  it('should return when detectNfts is called on a not supported network for detection', async () => {
     const selectedAddress = '0x1';
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress,
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
     });
-    nftController.configure({ selectedAddress });
-
-    const { chainId } = nftDetection.config;
-
-    await nftController.addNft(
-      '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-      '2573',
+    const mockGetSelectedAccount = jest.fn().mockReturnValue(selectedAccount);
+    await withController(
       {
-        description: 'Description 2573',
-        image: 'image/2573.png',
-        name: 'ID 2573',
-        standard: 'ERC721',
+        mockNetworkState: {
+          selectedNetworkClientId: 'goerli',
+        },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller }) => {
+        const mockNfts = jest
+          .spyOn(controller, 'detectNfts')
+          .mockImplementation();
+
+        // nock
+        const mockApiCall = nock(NFT_API_BASE_URL)
+          .get(`/users/${selectedAddress}/tokens`)
+          .query({
+            continuation: '',
+            limit: '50',
+            chainIds: '1',
+            includeTopBid: true,
+          })
+          .reply(200, {
+            tokens: [],
+          });
+
+        // call detectNfts
+        await controller.detectNfts(['0x507'], {
+          userAddress: selectedAddress,
+        });
+
+        expect(mockNfts).toHaveBeenCalled();
+        expect(mockApiCall.isDone()).toBe(false);
       },
     );
-
-    await nftDetection.detectNfts();
-
-    const nfts = nftController.state.allNfts[selectedAddress][chainId];
-
-    expect(nfts).toStrictEqual([
-      {
-        address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-        description: 'Description 2573',
-        image: 'image/2573.png',
-        name: 'ID 2573',
-        standard: 'ERC721',
-        tokenId: '2573',
-        favorite: false,
-        isCurrentlyOwned: true,
-      },
-      {
-        address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-        description: 'Description 2574',
-        image: 'image/2574.png',
-        name: 'ID 2574',
-        tokenId: '2574',
-        standard: 'ERC721',
-        favorite: false,
-        isCurrentlyOwned: true,
-      },
-    ]);
   });
 
-  it('should not autodetect NFTs that exist in the ignoreList', async () => {
-    const selectedAddress = '0x2';
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress: '0x2',
+  it('should detect and add NFTs correctly when blockaid result is not included in response', async () => {
+    const mockAddNfts = jest.fn();
+    const selectedAddress = '0x1';
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
     });
-    nftController.configure({ selectedAddress });
+    const mockGetSelectedAccount = jest.fn().mockReturnValue(selectedAccount);
+    await withController(
+      {
+        options: { addNfts: mockAddNfts },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
 
-    const { chainId } = nftDetection.config;
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
 
-    await nftDetection.detectNfts();
-    expect(nftController.state.allNfts[selectedAddress][chainId]).toHaveLength(
-      1,
+        await controller.detectNfts(['0x1']);
+
+        expect(mockAddNfts).toHaveBeenCalledWith(
+          [
+            {
+              tokenAddress: '0xCE7ec4B2DfB30eB6c0BB5656D33aAd6BFb4001Fc',
+              tokenId: '2577',
+              nftMetadata: {
+                description:
+                  "Redacted Remilio Babies is a collection of 10,000 neochibi pfpNFT's expanding the Milady Maker paradigm with the introduction of young J.I.T. energy and schizophrenic reactionary aesthetics. We are #REMILIONAIREs.",
+                image: 'https://imgtest',
+                imageThumbnail: 'https://imgSmall',
+                name: 'Remilio 632',
+                standard: 'ERC721',
+                imageOriginal: 'https://remilio.org/remilio/632.png',
+                rarityRank: 8872,
+                rarityScore: 343.443,
+                chainId: 1,
+              },
+            },
+            {
+              tokenAddress: '0x0B0fa4fF58D28A88d63235bd0756EDca69e49e6d',
+              tokenId: '2578',
+              nftMetadata: {
+                description: 'Description 2578',
+                image: 'https://imgtest',
+                imageThumbnail: 'https://imgSmall',
+                name: 'ID 2578',
+                standard: 'ERC721',
+                imageOriginal: 'https://remilio.org/remilio/632.png',
+                rarityRank: 8872,
+                rarityScore: 343.443,
+                chainId: 1,
+              },
+            },
+            {
+              tokenAddress: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
+              tokenId: '2574',
+              nftMetadata: {
+                description: 'Description 2574',
+                image: 'image/2574.png',
+                name: 'ID 2574',
+                standard: 'ERC721',
+                imageOriginal: 'imageOriginal/2574.png',
+                chainId: 1,
+              },
+            },
+          ],
+          selectedAccount.address,
+          Source.Detected,
+        );
+      },
     );
-    expect(nftController.state.ignoredNfts).toHaveLength(0);
-    nftController.removeAndIgnoreNft(
-      '0x1d963688FE2209A98dB35C67A041524822Cf04ff',
-      '2577',
-    );
+  });
 
-    expect(nftController.state.ignoredNfts).toHaveLength(1);
-    await nftDetection.detectNfts();
-    expect(nftController.state.allNfts[selectedAddress][chainId]).toHaveLength(
-      0,
+  it('should detect and add NFTs correctly with an array of chainIds', async () => {
+    const mockAddNfts = jest.fn();
+    const selectedAddress = '0x1';
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
+    });
+    const mockGetSelectedAccount = jest.fn().mockReturnValue(selectedAccount);
+    await withController(
+      {
+        options: { addNfts: mockAddNfts },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
+
+        await controller.detectNfts(['0x1', '0xe708']);
+        expect(mockAddNfts).toHaveBeenCalledWith(
+          [
+            {
+              tokenAddress: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1e5',
+              tokenId: '2',
+              nftMetadata: {
+                description: 'Description 2',
+                image: 'image/2.png',
+                name: 'ID 2',
+                standard: 'ERC721',
+                imageOriginal: 'imageOriginal/2.png',
+                chainId: 59144,
+              },
+            },
+            {
+              tokenAddress: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
+              tokenId: '2574',
+              nftMetadata: {
+                description: 'Description 2574',
+                image: 'image/2574.png',
+                name: 'ID 2574',
+                standard: 'ERC721',
+                imageOriginal: 'imageOriginal/2574.png',
+                chainId: 1,
+              },
+            },
+          ],
+          selectedAccount.address,
+          Source.Detected,
+        );
+      },
+    );
+  });
+
+  it('should detect and add NFTs by networkClientId correctly', async () => {
+    const mockAddNfts = jest.fn();
+    const mockGetSelectedAccount = jest.fn();
+    await withController(
+      {
+        options: {
+          addNfts: mockAddNfts,
+        },
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        const selectedAddress = '0x1';
+        const updatedSelectedAccount = createMockInternalAccount({
+          address: selectedAddress,
+        });
+        mockGetSelectedAccount.mockReturnValue(updatedSelectedAccount);
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
+
+        await controller.detectNfts(['0x1'], {
+          userAddress: '0x9',
+        });
+
+        expect(mockAddNfts).toHaveBeenCalledWith(
+          [
+            {
+              tokenAddress: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
+              tokenId: '2574',
+              nftMetadata: {
+                description: 'Description 2574',
+                image: 'image/2574.png',
+                name: 'ID 2574',
+                standard: 'ERC721',
+                imageOriginal: 'imageOriginal/2574.png',
+                chainId: 1,
+              },
+            },
+          ],
+          '0x9',
+          Source.Detected,
+        );
+      },
+    );
+  });
+
+  it('should not detect NFTs that exist in the ignoreList', async () => {
+    const mockAddNfts = jest.fn();
+    const mockGetSelectedAccount = jest.fn();
+    const mockGetNftState = jest.fn().mockImplementation(() => {
+      return {
+        ...getDefaultNftControllerState(),
+        ignoredNfts: [
+          // This address and token ID are always detected, as determined by
+          // the nock mocks setup in `beforeEach`
+          // TODO: Migrate nock setup into individual tests
+          {
+            address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
+            tokenId: '2574',
+          },
+        ],
+      };
+    });
+    const selectedAddress = '0x9';
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
+    });
+    await withController(
+      {
+        options: { addNfts: mockAddNfts, getNftState: mockGetNftState },
+        mockPreferencesState: { selectedAddress },
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        mockGetSelectedAccount.mockReturnValue(selectedAccount);
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
+
+        await controller.detectNfts(['0x1']);
+
+        // Should be called with empty array when all NFTs are in ignore list
+        expect(mockAddNfts).toHaveBeenCalledWith([], '0x9', Source.Detected);
+      },
     );
   });
 
   it('should not detect and add NFTs if there is no selectedAddress', async () => {
-    const selectedAddress = '';
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress,
-    });
-    const { chainId } = nftDetection.config;
-    await nftDetection.detectNfts();
-    const { allNfts } = nftController.state;
-    expect(allNfts[selectedAddress]?.[chainId]).toBeUndefined();
+    const mockAddNfts = jest.fn();
+    // mock uninitialised selectedAccount when it is ''
+    const mockGetSelectedAccount = jest.fn().mockReturnValue({ address: '' });
+    await withController(
+      {
+        options: { addNfts: mockAddNfts },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true, // auto-detect is enabled so it proceeds to check userAddress
+        });
+
+        await controller.detectNfts(['0x1']);
+
+        expect(mockAddNfts).not.toHaveBeenCalled();
+      },
+    );
   });
 
-  it('should not detect and add NFTs to the wrong selectedAddress', async () => {
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress: '0x9',
-    });
-    const { chainId } = nftDetection.config;
+  it('should return true if mainnet is detected', async () => {
+    const mockAddNfts = jest.fn();
+    const provider = new FakeProvider();
+    const mockNetworkClient: NetworkClient = {
+      configuration: {
+        chainId: ChainId.mainnet,
+        rpcUrl: 'https://test.network',
+        failoverRpcUrls: [],
+        ticker: 'TEST',
+        type: NetworkClientType.Custom,
+      },
+      provider,
+      blockTracker: new FakeBlockTracker({ provider }),
+      destroy: () => {
+        // do nothing
+      },
+    };
+    await withController(
+      { options: { addNfts: mockAddNfts } },
+      async ({ controller }) => {
+        const result = controller.isMainnetByNetworkClientId(mockNetworkClient);
+        expect(result).toBe(true);
+      },
+    );
+  });
 
-    nftController.configure({ selectedAddress: '0x9' });
-    nftDetection.detectNfts();
-    nftDetection.configure({ selectedAddress: '0x12' });
-    nftController.configure({ selectedAddress: '0x12' });
-    await new Promise((res) => setTimeout(() => res(true), 1000));
-    expect(nftDetection.config.selectedAddress).toStrictEqual('0x12');
+  it('should not detectNfts when disabled is false and useNftDetection is true', async () => {
+    await withController(
+      { options: { disabled: false } },
+      async ({ controller, controllerEvents }) => {
+        const mockNfts = jest
+          .spyOn(controller, 'detectNfts')
+          .mockImplementation();
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
 
-    expect(
-      nftController.state.allNfts[nftDetection.config.selectedAddress]?.[
-        chainId
-      ],
-    ).toBeUndefined();
+        expect(mockNfts).not.toHaveBeenCalled();
+      },
+    );
   });
 
   it('should not detect and add NFTs if preferences controller useNftDetection is set to false', async () => {
-    preferences.setUseNftDetection(false);
+    const mockAddNfts = jest.fn();
+    const mockGetSelectedAccount = jest.fn();
     const selectedAddress = '0x9';
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress,
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
     });
-    const { chainId } = nftController.config;
-    nftDetection.detectNfts();
-    expect(
-      nftController.state.allNfts[selectedAddress]?.[chainId],
-    ).toBeUndefined();
-  });
-
-  it('should not detect and add NFTs if preferences controller openSeaEnabled is set to false', async () => {
-    preferences.setOpenSeaEnabled(false);
-    const selectedAddress = '0x9';
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress,
-    });
-    const { chainId } = nftController.config;
-    nftDetection.detectNfts();
-    expect(
-      nftController.state.allNfts[selectedAddress]?.[chainId],
-    ).toBeUndefined();
-  });
-
-  it('should not add NFT if NFT or NFT contract has no information to display', async () => {
-    const nftHH2574 = {
-      address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-      description: 'Description 2574',
-      image: 'image/2574.png',
-      name: 'ID 2574',
-      tokenId: '2574',
-      standard: 'ERC721',
-      favorite: false,
-      isCurrentlyOwned: true,
-    };
-    const nftGG2574 = {
-      address: '0xCE7ec4B2DfB30eB6c0BB5656D33aAd6BFb4001Fc',
-      description: 'Description 2574',
-      image: 'image/2574.png',
-      name: 'ID 2574',
-      tokenId: '2574',
-      standard: 'ERC721',
-      favorite: false,
-      isCurrentlyOwned: true,
-    };
-    const nftII2577 = {
-      address: '0x0B0fa4fF58D28A88d63235bd0756EDca69e49e6d',
-      description: 'Description 2577',
-      image: 'image/2577.png',
-      name: 'ID 2577',
-      tokenId: '2577',
-      standard: 'ERC721',
-      favorite: false,
-      isCurrentlyOwned: true,
-    };
-    const nftContractHH = {
-      address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-      description: 'Description HH',
-      logo: 'url HH',
-      name: 'Name HH',
-      symbol: 'HH',
-      totalSupply: 10,
-    };
-    const nftContractGG = {
-      address: '0xCE7ec4B2DfB30eB6c0BB5656D33aAd6BFb4001Fc',
-      description: 'Description GG',
-      logo: 'url GG',
-      name: 'Name GG',
-      symbol: 'GG',
-      totalSupply: 10,
-    };
-    const nftContractII = {
-      address: '0x0B0fa4fF58D28A88d63235bd0756EDca69e49e6d',
-      description: 'Description II',
-      logo: 'url II',
-      name: 'Name II',
-      symbol: 'II',
-      totalSupply: 10,
-    };
-
-    const selectedAddress = '0x1';
-    nftDetection.configure({
-      selectedAddress,
-      networkType: MAINNET,
-    });
-
-    nftController.configure({
-      selectedAddress,
-      networkType: MAINNET,
-    });
-
-    const { chainId } = nftDetection.config;
-    await nftDetection.detectNfts();
-    // First fetch to API, only gets information from contract ending in HH
-    expect(nftController.state.allNfts[selectedAddress][chainId]).toStrictEqual(
-      [nftHH2574],
-    );
-
-    expect(
-      nftController.state.allNftContracts[selectedAddress][chainId],
-    ).toStrictEqual([nftContractHH]);
-    // During next call of assets detection, API succeds returning contract ending in gg information
-
-    nock(OPENSEA_PROXY_URL)
-      .get(`/asset_contract/0xCE7ec4B2DfB30eB6c0BB5656D33aAd6BFb4001Fc`)
-      .reply(200, {
-        description: 'Description GG',
-        symbol: 'GG',
-        total_supply: 10,
-        collection: {
-          image_url: 'url GG',
-          name: 'Name GG',
-        },
-      })
-      .get(`/asset_contract/0x0B0fa4fF58D28A88d63235bd0756EDca69e49e6d`)
-      .reply(200, {
-        description: 'Description II',
-        symbol: 'II',
-        total_supply: 10,
-        collection: {
-          image_url: 'url II',
-          name: 'Name II',
-        },
-      })
-      .get(`/assets?owner=0x1&offset=0&limit=50`)
-      .reply(200, {
-        assets: [
-          {
-            asset_contract: {
-              address: '0x0B0fa4fF58D28A88d63235bd0756EDca69e49e6d',
-              schema_name: 'ERC721',
-            },
-            collection: {
-              name: 'Collection 2577',
-              image_url: 'url',
-            },
-            description: 'Description 2577',
-            image_url: 'image/2577.png',
-            name: 'ID 2577',
-            token_id: '2577',
-          },
-          {
-            asset_contract: {
-              address: '0xCE7ec4B2DfB30eB6c0BB5656D33aAd6BFb4001Fc',
-              schema_name: 'ERC721',
-            },
-            collection: {
-              name: 'Collection 2574',
-              image_url: 'url',
-            },
-            description: 'Description 2574',
-            image_url: 'image/2574.png',
-            name: 'ID 2574',
-            token_id: '2574',
-          },
-          {
-            asset_contract: {
-              address: '0xebE4e5E773AFD2bAc25De0cFafa084CFb3cBf1eD',
-              schema_name: 'ERC721',
-            },
-            collection: {
-              name: 'Collection 2574',
-              image_url: 'url',
-            },
-            description: 'Description 2574',
-            image_url: 'image/2574.png',
-            name: 'ID 2574',
-            token_id: '2574',
-          },
-        ],
-      })
-      .get(`/assets?owner=0x1&offset=50&limit=50`)
-      .reply(200, {
-        assets: [],
-      });
-
-    // Now user should have respective NFTs
-    await nftDetection.detectNfts();
-    expect(
-      nftController.state.allNftContracts[selectedAddress][chainId],
-    ).toStrictEqual([nftContractHH, nftContractII, nftContractGG]);
-
-    expect(nftController.state.allNfts[selectedAddress][chainId]).toStrictEqual(
-      [nftHH2574, nftII2577, nftGG2574],
-    );
-  });
-
-  it('should fallback to use OpenSea API directly when the OpenSea proxy server is down or responds with a failure', async () => {
-    const selectedAddress = '0x3';
-
-    getOpenSeaApiKeyStub.mockImplementation(() => 'FAKE API KEY');
-    nftController.setApiKey('FAKE API KEY');
-
-    nock('https://proxy.metaswap.codefi.network:443', {
-      encodedQueryParams: true,
-    })
-      .get('/opensea/v1/api/v1/assets')
-      .query({ owner: selectedAddress, offset: '0', limit: '50' })
-      .replyWithError(new Error('Failed to fetch'));
-
-    nock('https://proxy.metaswap.codefi.network:443', {
-      encodedQueryParams: true,
-    })
-      .get('/opensea/v1/api/v1/assets')
-      .query({ owner: selectedAddress, offset: '50', limit: '50' })
-      .replyWithError(new Error('Failed to fetch'));
-
-    nock('https://api.opensea.io:443', { encodedQueryParams: true })
-      .get('/api/v1/assets')
-      .query({ owner: selectedAddress, offset: '0', limit: '50' })
-      .reply(200, {
-        assets: [
-          {
-            asset_contract: {
-              address: '0x1d963688fe2209a98db35c67a041524822cf04ff',
-              schema_name: 'ERC721',
-            },
-            collection: {
-              name: 'DIRECT FROM OPENSEA',
-              image_url: 'URL',
-            },
-            description: 'DESCRIPTION: DIRECT FROM OPENSEA',
-            image_original_url: 'DIRECT FROM OPENSEA.jpg',
-            name: 'NAME: DIRECT FROM OPENSEA',
-            token_id: '2577',
-          },
-        ],
-      });
-
-    nock('https://api.opensea.io:443', { encodedQueryParams: true })
-      .get('/api/v1/assets')
-      .query({ owner: selectedAddress, offset: '50', limit: '50' })
-      .reply(200, {
-        assets: [],
-      });
-
-    nock('https://api.opensea.io:443')
-      .get(`/api/v1/asset_contract/0x1d963688FE2209A98dB35C67A041524822Cf04ff`)
-      .reply(200, {
-        description: 'Description',
-        image_url: 'url',
-        name: 'Name',
-        symbol: 'FOO',
-        total_supply: 0,
-        collection: {
-          image_url: 'url',
-          name: 'Name',
-        },
-      });
-
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress,
-    });
-
-    nftController.configure({
-      networkType: MAINNET,
-      selectedAddress,
-    });
-
-    const { chainId } = nftDetection.config;
-
-    await nftDetection.detectNfts();
-
-    const nfts = nftController.state.allNfts[selectedAddress][chainId];
-    expect(nfts).toStrictEqual([
+    await withController(
       {
-        address: '0x1d963688FE2209A98dB35C67A041524822Cf04ff',
-        description: 'DESCRIPTION: DIRECT FROM OPENSEA',
-        imageOriginal: 'DIRECT FROM OPENSEA.jpg',
-        name: 'NAME: DIRECT FROM OPENSEA',
-        standard: 'ERC721',
-        tokenId: '2577',
-        favorite: false,
-        isCurrentlyOwned: true,
+        options: { addNfts: mockAddNfts, disabled: false },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
       },
-    ]);
+      async ({ controller, controllerEvents }) => {
+        mockGetSelectedAccount.mockReturnValue(selectedAccount);
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: false,
+        });
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
+
+        await controller.detectNfts(['0x1']);
+
+        expect(mockAddNfts).not.toHaveBeenCalled();
+      },
+    );
   });
 
-  it('should rethrow error when OpenSea proxy server fails with error other than fetch failure', async () => {
+  it('should not call addNfts when the request to Nft API call throws', async () => {
+    const selectedAccount = createMockInternalAccount({ address: '0x3' });
+    nock(NFT_API_BASE_URL)
+      .get(`/users/${selectedAccount.address}/tokens`)
+      .query({
+        continuation: '',
+        limit: '50',
+        chainIds: '1',
+        includeTopBid: true,
+      })
+      .replyWithError(new Error('Failed to fetch'))
+      .persist();
+    const mockAddNfts = jest.fn();
+    const mockGetSelectedAccount = jest.fn().mockReturnValue(selectedAccount);
+    await withController(
+      {
+        options: {
+          addNfts: mockAddNfts,
+        },
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
+
+        // eslint-disable-next-line jest/require-to-throw-message
+        await expect(() => controller.detectNfts(['0x1'])).rejects.toThrow();
+
+        expect(mockAddNfts).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('should rethrow error when Nft APi server fails with error other than fetch failure', async () => {
     const selectedAddress = '0x4';
-    nock('https://proxy.metaswap.codefi.network:443', {
-      encodedQueryParams: true,
-    })
-      .get('/opensea/v1/api/v1/assets')
-      .query({ owner: selectedAddress, offset: '0', limit: '50' })
-      .replyWithError(new Error('UNEXPECTED ERROR'));
-
-    nftDetection.configure({
-      networkType: MAINNET,
-      selectedAddress,
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
     });
+    const mockGetSelectedAccount = jest.fn().mockReturnValue(selectedAccount);
+    await withController(
+      { mockPreferencesState: {}, mockGetSelectedAccount },
+      async ({ controller, controllerEvents }) => {
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        // This mock is for the call under test
+        nock(NFT_API_BASE_URL)
+          .get(`/users/${selectedAddress}/tokens`)
+          .query({
+            continuation: '',
+            limit: '50',
+            chainIds: '1',
+            includeTopBid: true,
+          })
+          .replyWithError(new Error('UNEXPECTED ERROR'));
 
-    nftController.configure({
-      networkType: MAINNET,
-      selectedAddress,
+        await expect(() => controller.detectNfts(['0x1'])).rejects.toThrow(
+          'UNEXPECTED ERROR',
+        );
+      },
+    );
+  });
+
+  it('should rethrow error when attempt to add NFT fails', async () => {
+    const mockAddNfts = jest.fn();
+    const mockGetSelectedAccount = jest.fn();
+    const selectedAddress = '0x1';
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
     });
+    await withController(
+      {
+        options: { addNfts: mockAddNfts },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        mockGetSelectedAccount.mockReturnValue(selectedAccount);
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+        // Wait for detect call triggered by preferences state change to settle
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
+        mockAddNfts.mockRejectedValueOnce(new Error('UNEXPECTED ERROR'));
 
-    await expect(() => nftDetection.detectNfts()).rejects.toThrow(
-      'UNEXPECTED ERROR',
+        await expect(
+          async () => await controller.detectNfts(['0x1']),
+        ).rejects.toThrow('UNEXPECTED ERROR');
+      },
+    );
+  });
+
+  it('should not call detectNfts when settings change', async () => {
+    const mockGetSelectedAccount = jest
+      .fn()
+      .mockReturnValue(defaultSelectedAccount);
+    await withController(
+      {
+        options: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        const detectNfts = jest
+          .spyOn(controller, 'detectNfts')
+          .mockImplementation();
+
+        // Repeated preference changes should only trigger 1 detection
+        for (let i = 0; i < 5; i++) {
+          controllerEvents.triggerPreferencesStateChange({
+            ...getDefaultPreferencesState(),
+            useNftDetection: true,
+            securityAlertsEnabled: true,
+          });
+        }
+        await jestAdvanceTime({ duration: 1 });
+        expect(detectNfts).not.toHaveBeenCalled();
+
+        // Irrelevant preference changes shouldn't trigger a detection
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+          securityAlertsEnabled: true,
+        });
+        await jestAdvanceTime({ duration: 1 });
+        expect(detectNfts).not.toHaveBeenCalled();
+      },
+    );
+  });
+
+  it('should only updates once when detectNfts called twice', async () => {
+    const mockAddNfts = jest.fn();
+    const mockGetSelectedAccount = jest.fn();
+    const selectedAddress = '0x9';
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
+    });
+    await withController(
+      {
+        options: { addNfts: mockAddNfts, disabled: false },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        mockGetSelectedAccount.mockReturnValue(selectedAccount);
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+
+        await Promise.all([
+          controller.detectNfts(['0x1']),
+          controller.detectNfts(['0x1']),
+        ]);
+
+        expect(mockAddNfts).toHaveBeenCalledTimes(1);
+      },
+    );
+  });
+
+  it('should stop after first page when firstPageOnly is true', async () => {
+    const mockAddNfts = jest.fn();
+    const selectedAddress = '0xFirstPage';
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
+    });
+    const mockGetSelectedAccount = jest.fn().mockReturnValue(selectedAccount);
+
+    // Mock first page with continuation token
+    nock(NFT_API_BASE_URL)
+      .get(
+        `/users/${selectedAddress}/tokens?chainIds=1&limit=50&includeTopBid=true&continuation=`,
+      )
+      .reply(200, {
+        tokens: [
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtest1',
+              kind: 'erc721',
+              name: 'ID 2574',
+              description: 'Description 2574',
+              image: 'image/2574.png',
+              tokenId: '2574',
+              metadata: {
+                imageOriginal: 'imageOriginal/2574.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+            },
+            blockaidResult: {
+              result_type: BlockaidResultType.Benign,
+            },
+          },
+        ],
+        continuation: 'next-page-token',
+      });
+
+    // Mock second page that should NOT be called
+    const secondPageSpy = nock(NFT_API_BASE_URL)
+      .get(
+        `/users/${selectedAddress}/tokens?chainIds=1&limit=50&includeTopBid=true&continuation=next-page-token`,
+      )
+      .reply(200, {
+        tokens: [
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtest2',
+              kind: 'erc721',
+              name: 'ID 2575',
+              description: 'Description 2575',
+              image: 'image/2575.png',
+              tokenId: '2575',
+              metadata: {
+                imageOriginal: 'imageOriginal/2575.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+            },
+          },
+        ],
+      });
+
+    await withController(
+      {
+        options: { addNfts: mockAddNfts },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
+
+        await controller.detectNfts(['0x1'], { firstPageOnly: true });
+
+        // Verify second page was NOT called because we used firstPageOnly
+        expect(secondPageSpy.isDone()).toBe(false);
+
+        // Verify only first page NFTs were added
+        expect(mockAddNfts).toHaveBeenCalledTimes(1);
+        expect(mockAddNfts).toHaveBeenCalledWith(
+          [
+            {
+              tokenAddress: '0xtest1',
+              tokenId: '2574',
+              nftMetadata: {
+                description: 'Description 2574',
+                image: 'image/2574.png',
+                name: 'ID 2574',
+                standard: 'ERC721',
+                imageOriginal: 'imageOriginal/2574.png',
+                chainId: 1,
+              },
+            },
+          ],
+          selectedAccount.address,
+          Source.Detected,
+        );
+      },
+    );
+  });
+
+  it('should stop pagination when signal is aborted', async () => {
+    const mockAddNfts = jest.fn();
+    const selectedAddress = '0xAbortSignal';
+    const selectedAccount = createMockInternalAccount({
+      address: selectedAddress,
+    });
+    const mockGetSelectedAccount = jest.fn().mockReturnValue(selectedAccount);
+
+    // Mock first page with continuation token
+    nock(NFT_API_BASE_URL)
+      .get(
+        `/users/${selectedAddress}/tokens?chainIds=1&limit=50&includeTopBid=true&continuation=`,
+      )
+      .reply(200, {
+        tokens: [
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtest1',
+              kind: 'erc721',
+              name: 'ID 2574',
+              description: 'Description 2574',
+              image: 'image/2574.png',
+              tokenId: '2574',
+              metadata: {
+                imageOriginal: 'imageOriginal/2574.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+            },
+            blockaidResult: {
+              result_type: BlockaidResultType.Benign,
+            },
+          },
+        ],
+        continuation: 'next-page-token',
+      });
+
+    // Mock second page that should NOT be called
+    const secondPageSpy = nock(NFT_API_BASE_URL)
+      .get(
+        `/users/${selectedAddress}/tokens?chainIds=1&limit=50&includeTopBid=true&continuation=next-page-token`,
+      )
+      .reply(200, {
+        tokens: [
+          {
+            token: {
+              chainId: 1,
+              contract: '0xtest2',
+              kind: 'erc721',
+              name: 'ID 2575',
+              description: 'Description 2575',
+              image: 'image/2575.png',
+              tokenId: '2575',
+              metadata: {
+                imageOriginal: 'imageOriginal/2575.png',
+                imageMimeType: 'image/png',
+                tokenURI: 'tokenURITest',
+              },
+              isSpam: false,
+            },
+          },
+        ],
+      });
+
+    await withController(
+      {
+        options: { addNfts: mockAddNfts },
+        mockPreferencesState: {},
+        mockGetSelectedAccount,
+      },
+      async ({ controller, controllerEvents }) => {
+        controllerEvents.triggerPreferencesStateChange({
+          ...getDefaultPreferencesState(),
+          useNftDetection: true,
+        });
+
+        await jestAdvanceTime({
+          duration: 1,
+        });
+        mockAddNfts.mockReset();
+
+        const abortController = new AbortController();
+        // Abort the signal immediately
+        abortController.abort();
+
+        await controller.detectNfts(['0x1'], {
+          signal: abortController.signal,
+        });
+
+        // Verify second page was NOT called because signal was aborted
+        expect(secondPageSpy.isDone()).toBe(false);
+
+        // Verify only first page NFTs were added
+        expect(mockAddNfts).toHaveBeenCalledTimes(1);
+        expect(mockAddNfts).toHaveBeenCalledWith(
+          [
+            {
+              tokenAddress: '0xtest1',
+              tokenId: '2574',
+              nftMetadata: {
+                description: 'Description 2574',
+                image: 'image/2574.png',
+                name: 'ID 2574',
+                standard: 'ERC721',
+                imageOriginal: 'imageOriginal/2574.png',
+                chainId: 1,
+              },
+            },
+          ],
+          selectedAccount.address,
+          Source.Detected,
+        );
+      },
     );
   });
 });
+
+/**
+ * A collection of mock external controller events.
+ */
+type ControllerEvents = {
+  triggerPreferencesStateChange: (state: PreferencesState) => void;
+  triggerNetworkStateChange: (state: NetworkState) => void;
+};
+
+type WithControllerCallback<ReturnValue> = ({
+  controller,
+}: {
+  controller: NftDetectionController;
+  controllerEvents: ControllerEvents;
+}) => Promise<ReturnValue> | ReturnValue;
+
+type WithControllerOptions = {
+  options?: Partial<ConstructorParameters<typeof NftDetectionController>[0]>;
+  mockNetworkClientConfigurationsByNetworkClientId?: Record<
+    NetworkClientId,
+    NetworkClientConfiguration
+  >;
+  mockNetworkState?: Partial<NetworkState>;
+  mockPreferencesState?: Partial<PreferencesState>;
+  mockGetSelectedAccount?: jest.Mock<AccountsController['getSelectedAccount']>;
+  mockFindNetworkClientIdByChainId?: jest.Mock<
+    NetworkController['findNetworkClientIdByChainId']
+  >;
+};
+
+type WithControllerArgs<ReturnValue> =
+  | [WithControllerCallback<ReturnValue>]
+  | [WithControllerOptions, WithControllerCallback<ReturnValue>];
+
+/**
+ * Builds a controller based on the given options, and calls the given function
+ * with that controller.
+ *
+ * @param args - Either a function, or an options bag + a function. The options
+ * bag accepts controller options and config; the function
+ * will be called with the built controller.
+ * @returns Whatever the callback returns.
+ */
+async function withController<ReturnValue>(
+  ...args: WithControllerArgs<ReturnValue>
+): Promise<ReturnValue> {
+  const [
+    {
+      options = {},
+      mockNetworkClientConfigurationsByNetworkClientId = {},
+      mockFindNetworkClientIdByChainId = {},
+      mockNetworkState = {},
+      mockPreferencesState = {},
+      mockGetSelectedAccount = jest
+        .fn()
+        .mockReturnValue(defaultSelectedAccount),
+    },
+    testFunction,
+  ] = args.length === 2 ? args : [{}, args[0]];
+
+  const messenger: RootMessenger = new Messenger({
+    namespace: MOCK_ANY_NAMESPACE,
+  });
+
+  messenger.registerActionHandler(
+    'NetworkController:getState',
+    jest.fn<NetworkState, []>().mockReturnValue({
+      ...getDefaultNetworkControllerState(),
+      ...mockNetworkState,
+    }),
+  );
+
+  messenger.registerActionHandler(
+    'AccountsController:getSelectedAccount',
+    mockGetSelectedAccount,
+  );
+
+  const getNetworkClientById = buildMockGetNetworkClientById(
+    mockNetworkClientConfigurationsByNetworkClientId,
+  );
+  const findNetworkClientIdByChainId = buildMockFindNetworkClientIdByChainId(
+    mockFindNetworkClientIdByChainId,
+  );
+
+  messenger.registerActionHandler(
+    'NetworkController:getNetworkClientById',
+    getNetworkClientById,
+  );
+
+  messenger.registerActionHandler(
+    'NetworkController:findNetworkClientIdByChainId',
+    findNetworkClientIdByChainId,
+  );
+
+  messenger.registerActionHandler(
+    'PreferencesController:getState',
+    jest.fn<PreferencesState, []>().mockReturnValue({
+      ...getDefaultPreferencesState(),
+      ...mockPreferencesState,
+    }),
+  );
+
+  const nftDetectionControllerMessenger = new Messenger<
+    typeof controllerName,
+    AllActions,
+    AllEvents,
+    RootMessenger
+  >({
+    namespace: controllerName,
+    parent: messenger,
+  });
+  messenger.delegate({
+    messenger: nftDetectionControllerMessenger,
+    actions: [
+      'NetworkController:getState',
+      'NetworkController:getNetworkClientById',
+      'PreferencesController:getState',
+      'AccountsController:getSelectedAccount',
+      'NetworkController:findNetworkClientIdByChainId',
+    ],
+    events: [
+      'NetworkController:stateChange',
+      'PreferencesController:stateChange',
+    ],
+  });
+
+  const controller = new NftDetectionController({
+    messenger: nftDetectionControllerMessenger,
+    disabled: true,
+    addNfts: jest.fn(),
+    getNftState: getDefaultNftControllerState,
+    ...options,
+  });
+
+  const controllerEvents = {
+    triggerPreferencesStateChange: (state: PreferencesState): void => {
+      messenger.publish('PreferencesController:stateChange', state, []);
+    },
+    triggerNetworkStateChange: (state: NetworkState): void => {
+      messenger.publish('NetworkController:stateChange', state, []);
+    },
+  };
+
+  return await testFunction({
+    controller,
+    controllerEvents,
+  });
+}

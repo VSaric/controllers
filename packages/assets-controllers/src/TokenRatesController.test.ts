@@ -1,526 +1,1641 @@
-import * as sinon from 'sinon';
-import nock from 'nock';
-import { PreferencesController } from '@metamask/preferences-controller';
-import {
-  NetworkController,
-  NetworkControllerMessenger,
+import { deriveStateFromMetadata } from '@metamask/base-controller';
+import { ChainId, toChecksumHexAddress } from '@metamask/controller-utils';
+import { Messenger, MOCK_ANY_NAMESPACE } from '@metamask/messenger';
+import type {
+  MessengerActions,
+  MessengerEvents,
+  MockAnyNamespace,
+} from '@metamask/messenger';
+import type {
+  NetworkClientConfiguration,
+  NetworkClientId,
+  NetworkConfiguration,
+  NetworkState,
 } from '@metamask/network-controller';
-import { ControllerMessenger } from '@metamask/base-controller';
-import { TokenRatesController } from './TokenRatesController';
-import { TokensController } from './TokensController';
+import { getDefaultNetworkControllerState } from '@metamask/network-controller';
+import type { CaipAssetType, Hex } from '@metamask/utils';
+import { add0x, KnownCaipNamespace } from '@metamask/utils';
+import type { Patch } from 'immer';
 
-const COINGECKO_API = 'https://api.coingecko.com/api/v3';
-const COINGECKO_ETH_PATH = '/simple/token_price/ethereum';
-const COINGECKO_BSC_PATH = '/simple/token_price/binance-smart-chain';
-const COINGECKO_MATIC_PATH = '/simple/token_price/polygon-pos-network';
-const COINGECKO_ASSETS_PATH = '/asset_platforms';
-const COINGECKO_SUPPORTED_CURRENCIES = '/simple/supported_vs_currencies';
-const ADDRESS = '0x01';
+import { flushPromises } from '../../../tests/helpers.js';
+import { TOKEN_PRICES_BATCH_SIZE } from './assetsUtil.js';
+import type {
+  AbstractTokenPricesService,
+  EvmAssetWithMarketData,
+} from './token-prices-service/abstract-token-prices-service.js';
+import { ZERO_ADDRESS } from './token-prices-service/codefi-v2.js';
+import {
+  controllerName,
+  TokenRatesController,
+} from './TokenRatesController.js';
+import type {
+  MarketDataDetails,
+  Token,
+  TokenRatesControllerMessenger,
+  TokenRatesControllerState,
+} from './TokenRatesController.js';
+import { getDefaultTokensState } from './TokensController.js';
+import type { TokensControllerState } from './TokensController.js';
+
+const defaultSelectedAddress = '0x1111111111111111111111111111111111111111';
+
+type AllTokenRatesControllerActions =
+  MessengerActions<TokenRatesControllerMessenger>;
+
+type AllTokenRatesControllerEvents =
+  MessengerEvents<TokenRatesControllerMessenger>;
+
+type RootMessenger = Messenger<
+  MockAnyNamespace,
+  AllTokenRatesControllerActions,
+  AllTokenRatesControllerEvents
+>;
+
+/**
+ * Builds a messenger that `TokenRatesController` can use to communicate with other controllers.
+ *
+ * @param messenger - The root messenger.
+ * @returns The controller messenger.
+ */
+function buildTokenRatesControllerMessenger(
+  messenger: RootMessenger = new Messenger({ namespace: MOCK_ANY_NAMESPACE }),
+): TokenRatesControllerMessenger {
+  const tokenRatesControllerMessenger = new Messenger<
+    'TokenRatesController',
+    AllTokenRatesControllerActions,
+    AllTokenRatesControllerEvents,
+    RootMessenger
+  >({
+    namespace: controllerName,
+    parent: messenger,
+  });
+  messenger.delegate({
+    messenger: tokenRatesControllerMessenger,
+    actions: [
+      'TokensController:getState',
+      'NetworkController:getState',
+      'NetworkEnablementController:getState',
+    ],
+    events: ['TokensController:stateChange', 'NetworkController:stateChange'],
+  });
+  return tokenRatesControllerMessenger;
+}
 
 describe('TokenRatesController', () => {
-  let messenger: NetworkControllerMessenger;
-  beforeEach(() => {
-    nock(COINGECKO_API)
-      .get(COINGECKO_ASSETS_PATH)
-      .reply(200, [
+  describe('constructor', () => {
+    it('should set default state', async () => {
+      await withController(async ({ controller }) => {
+        expect(controller.state).toStrictEqual({
+          marketData: {},
+        });
+      });
+    });
+
+    it('should call setNativeAssetIdentifiers on tokenPricesService if available', async () => {
+      const setNativeAssetIdentifiers = jest.fn();
+      const tokenPricesService = buildMockTokenPricesService({
+        setNativeAssetIdentifiers,
+      });
+
+      await withController(
         {
-          id: 'binance-smart-chain',
-          chain_identifier: 56,
-          name: 'Binance Smart Chain',
-          shortname: 'BSC',
+          options: {
+            tokenPricesService,
+          },
         },
+        async () => {
+          expect(setNativeAssetIdentifiers).toHaveBeenCalledWith({
+            'eip155:1': 'eip155:1/slip44:60',
+            'eip155:137': 'eip155:137/slip44:966',
+          });
+        },
+      );
+    });
+
+    it('should not fail if tokenPricesService does not have setNativeAssetIdentifiers', async () => {
+      const tokenPricesService = buildMockTokenPricesService();
+      // Explicitly remove setNativeAssetIdentifiers to simulate an old service
+      delete (tokenPricesService as Partial<AbstractTokenPricesService>)
+        .setNativeAssetIdentifiers;
+
+      await withController(
         {
-          id: 'ethereum',
-          chain_identifier: 1,
-          name: 'Ethereum',
-          shortname: '',
+          options: {
+            tokenPricesService,
+          },
         },
+        async ({ controller }) => {
+          // Should not throw and controller should be created
+          expect(controller.state).toStrictEqual({
+            marketData: {},
+          });
+        },
+      );
+    });
+
+    it('clears persisted marketData at construction when isDeprecated() returns true', async () => {
+      const initialMarketData = {
+        '0x1': {
+          '0x0000000000000000000000000000000000000000': {
+            currency: 'ETH',
+            price: 0.001,
+          } as unknown as MarketDataDetails,
+        },
+      };
+
+      await withController(
         {
-          id: 'polygon-pos-network',
-          chain_identifier: 137,
-          name: 'Polygon',
-          shortname: 'MATIC',
+          options: {
+            isDeprecated: () => true,
+            state: { marketData: initialMarketData },
+          },
         },
-      ])
-      .get(
-        `${COINGECKO_ETH_PATH}?contract_addresses=0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359,${ADDRESS}&vs_currencies=eth`,
-      )
-      .reply(200, {
-        '0x89d24a6b4ccb1b6faa2625fe562bdd9a23260359': { eth: 0.00561045 },
-      })
-      .get(
-        `${COINGECKO_ETH_PATH}?contract_addresses=${ADDRESS}&vs_currencies=eth`,
-      )
-      .reply(200, {})
-      .get(`${COINGECKO_ETH_PATH}?contract_addresses=bar&vs_currencies=eth`)
-      .reply(200, {})
-      .get(
-        `${COINGECKO_ETH_PATH}?contract_addresses=${ADDRESS}&vs_currencies=gno`,
-      )
-      .reply(200, {})
-      .get(
-        `${COINGECKO_BSC_PATH}?contract_addresses=0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359,${ADDRESS}&vs_currencies=eth`,
-      )
-      .reply(200, {
-        '0x89d24a6b4ccb1b6faa2625fe562bdd9a23260359': { eth: 0.00561045 },
-      })
-      .get(`${COINGECKO_BSC_PATH}?contract_addresses=0xfoO&vs_currencies=eth`)
-      .reply(200, {})
-      .get(`${COINGECKO_BSC_PATH}?contract_addresses=bar&vs_currencies=eth`)
-      .reply(200, {})
-      .get(`${COINGECKO_BSC_PATH}?contract_addresses=0xfoO&vs_currencies=gno`)
-      .reply(200, {})
-      .get(COINGECKO_SUPPORTED_CURRENCIES)
-      .reply(200, ['eth', 'usd'])
-      .get(COINGECKO_ASSETS_PATH)
-      .reply(200, [
+        async ({ controller }) => {
+          expect(controller.state.marketData).toStrictEqual({});
+        },
+      );
+    });
+
+    it('preserves persisted marketData at construction when isDeprecated() returns false', async () => {
+      const initialMarketData = {
+        '0x1': {
+          '0x0000000000000000000000000000000000000000': {
+            currency: 'ETH',
+            price: 0.001,
+          } as unknown as MarketDataDetails,
+        },
+      };
+
+      await withController(
         {
-          id: 'binance-smart-chain',
-          chain_identifier: 56,
-          name: 'Binance Smart Chain',
-          shortname: 'BSC',
+          options: {
+            isDeprecated: () => false,
+            state: { marketData: initialMarketData },
+          },
         },
+        async ({ controller }) => {
+          expect(controller.state.marketData).toStrictEqual(initialMarketData);
+        },
+      );
+    });
+  });
+
+  describe('updateExchangeRates', () => {
+    it('does not fetch when disabled', async () => {
+      const tokenPricesService = buildMockTokenPricesService();
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      await withController(
         {
-          id: 'ethereum',
-          chain_identifier: 1,
-          name: 'Ethereum',
-          shortname: '',
+          options: {
+            tokenPricesService,
+            disabled: true,
+          },
         },
+        async ({ controller }) => {
+          await controller.updateExchangeRates([
+            {
+              chainId: '0x1',
+              nativeCurrency: 'ETH',
+            },
+          ]);
+
+          expect(tokenPricesService.fetchTokenPrices).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    it('does not fetch or update state when isDeprecated returns true', async () => {
+      const tokenPricesService = buildMockTokenPricesService();
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      await withController(
         {
-          id: 'polygon-pos-network',
-          chain_identifier: 137,
-          name: 'Polygon',
-          shortname: 'MATIC',
+          options: {
+            tokenPricesService,
+            isDeprecated: () => true,
+          },
         },
-      ])
-      .persist();
+        async ({ controller }) => {
+          const stateBefore = controller.state.marketData;
 
-    nock('https://min-api.cryptocompare.com')
-      .get('/data/price?fsym=ETH&tsyms=USD')
-      .reply(200, { USD: 179.63 })
-      .persist();
+          await controller.updateExchangeRates([
+            {
+              chainId: '0x1',
+              nativeCurrency: 'ETH',
+            },
+          ]);
 
-    messenger = new ControllerMessenger().getRestricted({
-      name: 'NetworkController',
-      allowedEvents: ['NetworkController:stateChange'],
-      allowedActions: [],
-    });
-  });
-
-  afterEach(() => {
-    nock.cleanAll();
-    sinon.restore();
-    messenger.clearEventSubscriptions('NetworkController:stateChange');
-  });
-
-  it('should set default state', () => {
-    const controller = new TokenRatesController({
-      onTokensStateChange: sinon.stub(),
-      onCurrencyRateStateChange: sinon.stub(),
-      onNetworkStateChange: sinon.stub(),
-    });
-    expect(controller.state).toStrictEqual({
-      contractExchangeRates: {},
-    });
-  });
-
-  it('should initialize with the default config', () => {
-    const controller = new TokenRatesController({
-      onTokensStateChange: sinon.stub(),
-      onCurrencyRateStateChange: sinon.stub(),
-      onNetworkStateChange: sinon.stub(),
-    });
-    expect(controller.config).toStrictEqual({
-      disabled: false,
-      interval: 180000,
-      nativeCurrency: 'eth',
-      chainId: '',
-      tokens: [],
-      threshold: 21600000,
-    });
-  });
-
-  it('should throw when tokens property is accessed', () => {
-    const controller = new TokenRatesController({
-      onTokensStateChange: sinon.stub(),
-      onCurrencyRateStateChange: sinon.stub(),
-      onNetworkStateChange: sinon.stub(),
-    });
-    expect(() => console.log(controller.tokens)).toThrow(
-      'Property only used for setting',
-    );
-  });
-
-  it('should poll and update rate in the right interval', async () => {
-    const pollSpy = jest.spyOn(TokenRatesController.prototype, 'poll');
-    const interval = 100;
-    const times = 5;
-    new TokenRatesController(
-      {
-        onTokensStateChange: jest.fn(),
-        onCurrencyRateStateChange: jest.fn(),
-        onNetworkStateChange: jest.fn(),
-      },
-      {
-        interval,
-        tokens: [{ address: 'bar', decimals: 0, symbol: '', aggregators: [] }],
-      },
-    );
-
-    expect(pollSpy).toHaveBeenCalledTimes(1);
-    expect(pollSpy).not.toHaveBeenCalledTimes(times);
-    await new Promise((resolve) => {
-      setTimeout(resolve, interval * (times - 0.5));
-    });
-    expect(pollSpy).toHaveBeenCalledTimes(times);
-    pollSpy.mockClear();
-  });
-
-  it('should not update rates if disabled', async () => {
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange: sinon.stub(),
-        onCurrencyRateStateChange: sinon.stub(),
-        onNetworkStateChange: sinon.stub(),
-      },
-      {
-        interval: 10,
-      },
-    );
-    controller.fetchExchangeRate = sinon.stub();
-    controller.disabled = true;
-    await controller.updateExchangeRates();
-    expect((controller.fetchExchangeRate as any).called).toBe(false);
-  });
-
-  it('should clear previous interval', async () => {
-    const mock = sinon.stub(global, 'clearTimeout');
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange: sinon.stub(),
-        onCurrencyRateStateChange: sinon.stub(),
-        onNetworkStateChange: sinon.stub(),
-      },
-      { interval: 1337 },
-    );
-    await new Promise<void>((resolve) => {
-      setTimeout(() => {
-        controller.poll(1338);
-        expect(mock.called).toBe(true);
-        resolve();
-      }, 100);
-    });
-  });
-
-  it('should update all rates', async () => {
-    new NetworkController({ messenger });
-    const preferences = new PreferencesController();
-    const tokensController = new TokensController({
-      onPreferencesStateChange: (listener) => preferences.subscribe(listener),
-      onNetworkStateChange: (listener) =>
-        messenger.subscribe('NetworkController:stateChange', listener),
-    });
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange: (listener) => tokensController.subscribe(listener),
-        onCurrencyRateStateChange: sinon.stub(),
-        onNetworkStateChange: (listener) =>
-          messenger.subscribe('NetworkController:stateChange', listener),
-      },
-      { interval: 10, chainId: '1' },
-    );
-    const address = '0x89d24A6b4CcB1B6fAA2625fE562bDD9a23260359';
-    expect(controller.state.contractExchangeRates).toStrictEqual({});
-    controller.tokens = [
-      { address, decimals: 18, symbol: 'DAI', aggregators: [] },
-      { address: ADDRESS, decimals: 0, symbol: '', aggregators: [] },
-    ];
-    await controller.updateExchangeRates();
-    expect(Object.keys(controller.state.contractExchangeRates)).toContain(
-      address,
-    );
-    expect(controller.state.contractExchangeRates[address]).toBeGreaterThan(0);
-    expect(Object.keys(controller.state.contractExchangeRates)).toContain(
-      ADDRESS,
-    );
-    expect(controller.state.contractExchangeRates[ADDRESS]).toStrictEqual(0);
-  });
-
-  it('should handle balance not found in API', async () => {
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange: sinon.stub(),
-        onCurrencyRateStateChange: sinon.stub(),
-        onNetworkStateChange: sinon.stub(),
-      },
-      { interval: 10 },
-    );
-    sinon.stub(controller, 'fetchExchangeRate').throws({
-      error: 'Not Found',
-      message: 'Not Found',
-    });
-    expect(controller.state.contractExchangeRates).toStrictEqual({});
-    controller.tokens = [
-      { address: 'bar', decimals: 0, symbol: '', aggregators: [] },
-    ];
-    const mock = sinon.stub(controller, 'updateExchangeRates');
-    await controller.updateExchangeRates();
-    expect(mock).not.toThrow();
-  });
-
-  it('should update exchange rates when tokens change', async () => {
-    let tokenStateChangeListener: (state: any) => void;
-    const onTokensStateChange = sinon.stub().callsFake((listener) => {
-      tokenStateChangeListener = listener;
-    });
-    const onCurrencyRateStateChange = sinon.stub();
-    const onNetworkStateChange = sinon.stub();
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange,
-        onCurrencyRateStateChange,
-        onNetworkStateChange,
-      },
-      { interval: 10 },
-    );
-
-    const updateExchangeRatesStub = sinon.stub(
-      controller,
-      'updateExchangeRates',
-    );
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    tokenStateChangeListener!({ tokens: [], detectedTokens: [] });
-    // FIXME: This is now being called twice
-    expect(updateExchangeRatesStub.callCount).toStrictEqual(2);
-  });
-
-  it('should update exchange rates when native currency changes', async () => {
-    let currencyRateStateChangeListener: (state: any) => void;
-    const onTokensStateChange = sinon.stub();
-    const onCurrencyRateStateChange = sinon.stub().callsFake((listener) => {
-      currencyRateStateChangeListener = listener;
-    });
-    const onNetworkStateChange = sinon.stub();
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange,
-        onCurrencyRateStateChange,
-        onNetworkStateChange,
-      },
-      { interval: 10 },
-    );
-
-    const updateExchangeRatesStub = sinon.stub(
-      controller,
-      'updateExchangeRates',
-    );
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    currencyRateStateChangeListener!({ nativeCurrency: 'dai' });
-    // FIXME: This is now being called twice
-    expect(updateExchangeRatesStub.callCount).toStrictEqual(2);
-  });
-
-  it('should update exchange rates when native currency is not supported by coingecko', async () => {
-    nock(COINGECKO_API)
-      .get(`${COINGECKO_MATIC_PATH}`)
-      .query({ contract_addresses: '0x02,0x03', vs_currencies: 'eth' })
-      .reply(200, {
-        '0x02': {
-          eth: 0.001, // token value in terms of ETH
+          expect(tokenPricesService.fetchTokenPrices).not.toHaveBeenCalled();
+          expect(controller.state.marketData).toBe(stateBefore);
         },
-        '0x03': {
-          eth: 0.002,
-        },
-      })
-      .persist();
-
-    nock('https://min-api.cryptocompare.com')
-      .get('/data/price?fsym=ETH&tsyms=MATIC')
-      .reply(200, { MATIC: 0.5 }) // .5 eth to 1 matic
-      .persist();
-
-    const expectedExchangeRates = {
-      '0x02': 0.0005, // token value in terms of matic = (token value in eth) * (eth value in matic) = .001 * .5
-      '0x03': 0.001,
-    };
-
-    let tokenStateChangeListener: (state: any) => void;
-    const onTokensStateChange = sinon.stub().callsFake((listener) => {
-      tokenStateChangeListener = listener;
+      );
     });
 
-    const onNetworkStateChange = sinon.stub();
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange,
-        onCurrencyRateStateChange: sinon.stub(),
-        onNetworkStateChange,
-      },
-      { interval: 10 },
-    );
-    await controller.configure({ chainId: '137', nativeCurrency: 'MATIC' });
+    it('clears stale marketData when isDeprecated toggles to true at runtime', async () => {
+      const tokenPricesService = buildMockTokenPricesService();
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+      let deprecated = false;
+      const initialMarketData = {
+        '0x1': {
+          '0x0000000000000000000000000000000000000000': {
+            currency: 'ETH',
+            price: 0.001,
+          } as unknown as MarketDataDetails,
+        },
+      };
 
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    await tokenStateChangeListener!({
-      tokens: [
+      await withController(
         {
-          address: '0x02',
-          decimals: 18,
-          image: undefined,
-          symbol: 'bar',
-          isERC721: false,
+          options: {
+            tokenPricesService,
+            isDeprecated: () => deprecated,
+            state: { marketData: initialMarketData },
+          },
         },
-        {
-          address: '0x03',
-          decimals: 18,
-          image: undefined,
-          symbol: 'bazz',
-          isERC721: false,
+        async ({ controller }) => {
+          expect(controller.state.marketData).toStrictEqual(initialMarketData);
+
+          deprecated = true;
+
+          await controller.updateExchangeRates([
+            {
+              chainId: '0x1',
+              nativeCurrency: 'ETH',
+            },
+          ]);
+
+          expect(tokenPricesService.fetchTokenPrices).not.toHaveBeenCalled();
+          expect(controller.state.marketData).toStrictEqual({});
         },
-      ],
-      detectedTokens: [],
+      );
     });
 
-    await controller.updateExchangeRates();
+    it('fetches rates for tokens in one batch', async () => {
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
 
-    expect(controller.state.contractExchangeRates).toStrictEqual(
-      expectedExchangeRates,
-    );
+      const tokenPricesService = buildMockTokenPricesService({
+        fetchTokenPrices: fetchTokenPricesWithIncreasingPriceForEachToken,
+      });
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      await withController(
+        {
+          options: {
+            tokenPricesService,
+          },
+          mockTokensControllerState: {
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+          },
+        },
+        async ({ controller }) => {
+          await controller.updateExchangeRates([
+            {
+              chainId,
+              nativeCurrency,
+            },
+          ]);
+
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledTimes(1);
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledWith({
+            assets: [
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000000',
+              },
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000001',
+              },
+            ],
+            currency: nativeCurrency,
+          });
+
+          expect(controller.state.marketData).toStrictEqual({
+            '0x1': {
+              '0x0000000000000000000000000000000000000000':
+                expect.objectContaining({
+                  currency: nativeCurrency,
+                  price: 0.001,
+                }),
+              '0x0000000000000000000000000000000000000001':
+                expect.objectContaining({
+                  currency: nativeCurrency,
+                  price: 0.002,
+                }),
+            },
+          });
+        },
+      );
+    });
+
+    it('fetches rates for all tokens in batches', async () => {
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
+
+      const tokenPricesService = buildMockTokenPricesService({
+        fetchTokenPrices: fetchTokenPricesWithIncreasingPriceForEachToken,
+      });
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      const tokenAddresses = [...new Array(200).keys()]
+        .map(buildAddress)
+        .sort();
+      const tokens = tokenAddresses.map((tokenAddress) => {
+        return buildToken({ address: tokenAddress });
+      });
+      await withController(
+        {
+          options: {
+            tokenPricesService,
+          },
+          mockTokensControllerState: {
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: tokens,
+              },
+            },
+          },
+        },
+        async ({ controller }) => {
+          await controller.updateExchangeRates([
+            {
+              chainId,
+              nativeCurrency,
+            },
+          ]);
+          const numBatches = Math.ceil(
+            tokenAddresses.length / TOKEN_PRICES_BATCH_SIZE,
+          );
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledTimes(
+            numBatches,
+          );
+
+          for (let i = 1; i <= numBatches; i++) {
+            expect(tokenPricesService.fetchTokenPrices).toHaveBeenNthCalledWith(
+              i,
+              {
+                assets: tokenAddresses
+                  .slice(
+                    (i - 1) * TOKEN_PRICES_BATCH_SIZE,
+                    i * TOKEN_PRICES_BATCH_SIZE,
+                  )
+                  .map((tokenAddress) => ({
+                    chainId,
+                    tokenAddress,
+                  })),
+                currency: nativeCurrency,
+              },
+            );
+          }
+        },
+      );
+    });
+
+    it('leaves unsupported chain state keys empty', async () => {
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
+
+      const tokenPricesService = buildMockTokenPricesService({
+        fetchTokenPrices: fetchTokenPricesWithIncreasingPriceForEachToken,
+        validateChainIdSupported: (_chainId: unknown): _chainId is Hex => false,
+      });
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      await withController(
+        {
+          options: {
+            tokenPricesService,
+          },
+        },
+        async ({ controller }) => {
+          await controller.updateExchangeRates([
+            {
+              chainId,
+              nativeCurrency,
+            },
+          ]);
+
+          expect(tokenPricesService.fetchTokenPrices).not.toHaveBeenCalled();
+          expect(controller.state.marketData).toStrictEqual({
+            [chainId]: {},
+          });
+        },
+      );
+    });
+
+    it('fetches rates for unsupported native currencies', async () => {
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
+
+      const tokenPricesService = buildMockTokenPricesService({
+        fetchTokenPrices: async ({ currency }) => {
+          return [
+            {
+              tokenAddress: ZERO_ADDRESS,
+              chainId,
+              assetId: `${KnownCaipNamespace.Eip155}:1/slip44:60`,
+              currency,
+              price: 50,
+              pricePercentChange1d: 0,
+              priceChange1d: 0,
+              allTimeHigh: 60,
+              allTimeLow: 40,
+              circulatingSupply: 2000,
+              dilutedMarketCap: 1000,
+              high1d: 55,
+              low1d: 45,
+              marketCap: 2000,
+              marketCapPercentChange1d: 100,
+              pricePercentChange14d: 100,
+              pricePercentChange1h: 1,
+              pricePercentChange1y: 200,
+              pricePercentChange200d: 300,
+              pricePercentChange30d: 200,
+              pricePercentChange7d: 100,
+              totalVolume: 100,
+            },
+            {
+              tokenAddress: '0x0000000000000000000000000000000000000001',
+              chainId,
+              assetId: `${KnownCaipNamespace.Eip155}:1/erc20:0x0000000000000000000000000000000000000001`,
+              currency,
+              price: 100,
+              pricePercentChange1d: 0,
+              priceChange1d: 0,
+              allTimeHigh: 200,
+              allTimeLow: 80,
+              circulatingSupply: 2000,
+              dilutedMarketCap: 500,
+              high1d: 110,
+              low1d: 95,
+              marketCap: 1000,
+              marketCapPercentChange1d: 100,
+              pricePercentChange14d: 100,
+              pricePercentChange1h: 1,
+              pricePercentChange1y: 200,
+              pricePercentChange200d: 300,
+              pricePercentChange30d: 200,
+              pricePercentChange7d: 100,
+              totalVolume: 100,
+            },
+          ];
+        },
+        validateCurrencySupported: (_currency: unknown): _currency is string =>
+          false,
+      });
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      await withController(
+        {
+          options: {
+            tokenPricesService,
+          },
+          mockTokensControllerState: {
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+          },
+        },
+        async ({ controller }) => {
+          await controller.updateExchangeRates([
+            {
+              chainId,
+              nativeCurrency,
+            },
+          ]);
+
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledTimes(1);
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledWith({
+            assets: [
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000000',
+              },
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000001',
+              },
+            ],
+            currency: 'usd',
+          });
+
+          expect(controller.state.marketData).toStrictEqual({
+            '0x1': {
+              '0x0000000000000000000000000000000000000000': {
+                tokenAddress: '0x0000000000000000000000000000000000000000',
+                chainId: '0x1',
+                assetId: 'eip155:1/slip44:60',
+                currency: 'ETH',
+                price: 1,
+                pricePercentChange1d: 0,
+                priceChange1d: 0,
+                allTimeHigh: 1.2,
+                allTimeLow: 0.8,
+                circulatingSupply: 2000,
+                dilutedMarketCap: 20,
+                high1d: 1.1,
+                low1d: 0.9,
+                marketCap: 40,
+                marketCapPercentChange1d: 100,
+                pricePercentChange14d: 100,
+                pricePercentChange1h: 1,
+                pricePercentChange1y: 200,
+                pricePercentChange200d: 300,
+                pricePercentChange30d: 200,
+                pricePercentChange7d: 100,
+                totalVolume: 2,
+              },
+              '0x0000000000000000000000000000000000000001': {
+                tokenAddress: '0x0000000000000000000000000000000000000001',
+                chainId: '0x1',
+                assetId:
+                  'eip155:1/erc20:0x0000000000000000000000000000000000000001',
+                currency: 'ETH',
+                price: 2,
+                pricePercentChange1d: 0,
+                priceChange1d: 0,
+                allTimeHigh: 4,
+                allTimeLow: 1.6,
+                circulatingSupply: 2000,
+                dilutedMarketCap: 10,
+                high1d: 2.2,
+                low1d: 1.9,
+                marketCap: 20,
+                marketCapPercentChange1d: 100,
+                pricePercentChange14d: 100,
+                pricePercentChange1h: 1,
+                pricePercentChange1y: 200,
+                pricePercentChange200d: 300,
+                pricePercentChange30d: 200,
+                pricePercentChange7d: 100,
+                totalVolume: 2,
+              },
+            },
+          });
+        },
+      );
+    });
+
+    it('does not convert prices when the native currency fallback price is 0', async () => {
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
+
+      const tokenPricesService = buildMockTokenPricesService({
+        fetchTokenPrices: async ({ currency }) => {
+          return [
+            {
+              tokenAddress: ZERO_ADDRESS,
+              chainId,
+              assetId: `${KnownCaipNamespace.Eip155}:1/slip44:60`,
+              currency,
+              price: 0,
+              pricePercentChange1d: 0,
+              priceChange1d: 0,
+              allTimeHigh: 60,
+              allTimeLow: 40,
+              circulatingSupply: 2000,
+              dilutedMarketCap: 1000,
+              high1d: 55,
+              low1d: 45,
+              marketCap: 2000,
+              marketCapPercentChange1d: 100,
+              pricePercentChange14d: 100,
+              pricePercentChange1h: 1,
+              pricePercentChange1y: 200,
+              pricePercentChange200d: 300,
+              pricePercentChange30d: 200,
+              pricePercentChange7d: 100,
+              totalVolume: 100,
+            },
+            {
+              tokenAddress: '0x0000000000000000000000000000000000000001',
+              chainId,
+              assetId: `${KnownCaipNamespace.Eip155}:1/erc20:0x0000000000000000000000000000000000000001`,
+              currency,
+              price: 100,
+              pricePercentChange1d: 0,
+              priceChange1d: 0,
+              allTimeHigh: 200,
+              allTimeLow: 80,
+              circulatingSupply: 2000,
+              dilutedMarketCap: 500,
+              high1d: 110,
+              low1d: 95,
+              marketCap: 1000,
+              marketCapPercentChange1d: 100,
+              pricePercentChange14d: 100,
+              pricePercentChange1h: 1,
+              pricePercentChange1y: 200,
+              pricePercentChange200d: 300,
+              pricePercentChange30d: 200,
+              pricePercentChange7d: 100,
+              totalVolume: 100,
+            },
+          ];
+        },
+        validateCurrencySupported: (_currency: unknown): _currency is string =>
+          false,
+      });
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      await withController(
+        {
+          options: {
+            tokenPricesService,
+          },
+          mockTokensControllerState: {
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+          },
+        },
+        async ({ controller }) => {
+          await controller.updateExchangeRates([
+            {
+              chainId,
+              nativeCurrency,
+            },
+          ]);
+
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledTimes(1);
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledWith({
+            assets: [
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000000',
+              },
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000001',
+              },
+            ],
+            currency: 'usd',
+          });
+
+          expect(controller.state.marketData).toStrictEqual({
+            '0x1': {},
+          });
+        },
+      );
+    });
+
+    it('does not convert prices when the native currency fallback price is missing', async () => {
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
+
+      const tokenPricesService = buildMockTokenPricesService({
+        fetchTokenPrices: async ({ currency }) => {
+          return [
+            {
+              tokenAddress: '0x0000000000000000000000000000000000000001',
+              chainId,
+              assetId: `${KnownCaipNamespace.Eip155}:1/erc20:0x0000000000000000000000000000000000000001`,
+              currency,
+              price: 100,
+              pricePercentChange1d: 0,
+              priceChange1d: 0,
+              allTimeHigh: 200,
+              allTimeLow: 80,
+              circulatingSupply: 2000,
+              dilutedMarketCap: 500,
+              high1d: 110,
+              low1d: 95,
+              marketCap: 1000,
+              marketCapPercentChange1d: 100,
+              pricePercentChange14d: 100,
+              pricePercentChange1h: 1,
+              pricePercentChange1y: 200,
+              pricePercentChange200d: 300,
+              pricePercentChange30d: 200,
+              pricePercentChange7d: 100,
+              totalVolume: 100,
+            },
+          ];
+        },
+        validateCurrencySupported: (_currency: unknown): _currency is string =>
+          false,
+      });
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      await withController(
+        {
+          options: {
+            tokenPricesService,
+          },
+          mockTokensControllerState: {
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+          },
+        },
+        async ({ controller }) => {
+          await controller.updateExchangeRates([
+            {
+              chainId,
+              nativeCurrency,
+            },
+          ]);
+
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledTimes(1);
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledWith({
+            assets: [
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000000',
+              },
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000001',
+              },
+            ],
+            currency: 'usd',
+          });
+
+          expect(controller.state.marketData).toStrictEqual({
+            '0x1': {},
+          });
+        },
+      );
+    });
   });
 
-  it('should clear contractExchangeRates state when network is changed', async () => {
-    nock(COINGECKO_API)
-      .get(`${COINGECKO_ETH_PATH}`)
-      .query({ contract_addresses: '0x02,0x03', vs_currencies: 'eth' })
-      .reply(200, {
-        '0x02': {
-          eth: 0.001, // token value in terms of ETH
-        },
-        '0x03': {
-          eth: 0.002,
-        },
-      })
-      .persist();
+  describe('_executePoll', () => {
+    it('fetches rates for the given chains', async () => {
+      await withController({}, async ({ controller }) => {
+        jest.spyOn(controller, 'updateExchangeRates');
 
-    let networkChangeListener: (state: any) => void;
-    const onNetworkStateChange = sinon.stub().callsFake((listener) => {
-      networkChangeListener = listener;
+        await controller._executePoll({ chainIds: ['0x1'] });
+
+        expect(controller.updateExchangeRates).toHaveBeenCalledWith([
+          {
+            chainId: '0x1',
+            nativeCurrency: 'ETH',
+          },
+        ]);
+      });
     });
 
-    let tokenStateChangeListener: (state: any) => void;
-    const onTokensStateChange = sinon.stub().callsFake((listener) => {
-      tokenStateChangeListener = listener;
-    });
-
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange,
-        onNetworkStateChange,
-        onCurrencyRateStateChange: sinon.stub(),
-      },
-      { interval: 10 },
-    );
-
-    await controller.configure({ chainId: '1', nativeCurrency: 'ETH' });
-
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    await tokenStateChangeListener!({
-      tokens: [
+    it('does not include chains with no network configuration', async () => {
+      await withController(
         {
-          address: '0x02',
-          decimals: 18,
-          image: undefined,
-          symbol: 'bar',
-          isERC721: false,
+          mockNetworkState: {
+            networkConfigurationsByChainId: {},
+          },
         },
+        async ({ controller }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+
+          await controller._executePoll({ chainIds: ['0x1'] });
+
+          expect(controller.updateExchangeRates).toHaveBeenCalledWith([]);
+        },
+      );
+    });
+
+    it('does nothing when isDeprecated returns true', async () => {
+      await withController(
         {
-          address: '0x03',
-          decimals: 18,
-          image: undefined,
-          symbol: 'bazz',
-          isERC721: false,
+          options: {
+            isDeprecated: () => true,
+          },
         },
-      ],
-      detectedTokens: [],
+        async ({ controller }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+
+          await controller._executePoll({ chainIds: ['0x1'] });
+
+          expect(controller.updateExchangeRates).not.toHaveBeenCalled();
+        },
+      );
     });
 
-    await controller.updateExchangeRates();
+    it('clears stale marketData when isDeprecated toggles to true at runtime', async () => {
+      let deprecated = false;
+      const initialMarketData = {
+        '0x1': {
+          '0x0000000000000000000000000000000000000000': {
+            currency: 'ETH',
+            price: 0.001,
+          } as unknown as MarketDataDetails,
+        },
+      };
 
-    expect(controller.state.contractExchangeRates).toStrictEqual({
-      '0x02': 0.001,
-      '0x03': 0.002,
+      await withController(
+        {
+          options: {
+            isDeprecated: () => deprecated,
+            state: { marketData: initialMarketData },
+          },
+        },
+        async ({ controller }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+          expect(controller.state.marketData).toStrictEqual(initialMarketData);
+
+          deprecated = true;
+
+          await controller._executePoll({ chainIds: ['0x1'] });
+
+          expect(controller.updateExchangeRates).not.toHaveBeenCalled();
+          expect(controller.state.marketData).toStrictEqual({});
+        },
+      );
     });
-
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    await networkChangeListener!({
-      providerConfig: { chainId: '4' },
-    });
-
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    await tokenStateChangeListener!({
-      tokens: [],
-      detectedTokens: [],
-    });
-
-    expect(controller.state.contractExchangeRates).toStrictEqual({});
   });
 
-  it('should update exchange rates when detected tokens are added', async () => {
-    nock(COINGECKO_API)
-      .get(`${COINGECKO_ETH_PATH}`)
-      .query({ contract_addresses: '0x02,0x03', vs_currencies: 'eth' })
-      .reply(200, {
-        '0x02': {
-          eth: 0.001,
-        },
-        '0x03': {
-          eth: 0.002,
-        },
-      })
-      .persist();
+  describe('TokensController:stateChange', () => {
+    it('fetches rates for all updated chains', async () => {
+      jest.useFakeTimers();
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
 
-    let tokenStateChangeListener: (state: any) => void;
-    const onTokensStateChange = sinon.stub().callsFake((listener) => {
-      tokenStateChangeListener = listener;
+      const tokenPricesService = buildMockTokenPricesService({
+        fetchTokenPrices: fetchTokenPricesWithIncreasingPriceForEachToken,
+      });
+      jest.spyOn(tokenPricesService, 'fetchTokenPrices');
+
+      await withController(
+        {
+          options: {
+            tokenPricesService,
+          },
+        },
+        async ({ controller, triggerTokensStateChange }) => {
+          triggerTokensStateChange({
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+            allDetectedTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                  {
+                    address: '0x0000000000000000000000000000000000000002',
+                    decimals: 0,
+                    symbol: 'TOK2',
+                  },
+                ],
+              },
+            },
+            allIgnoredTokens: {},
+          });
+
+          jest.advanceTimersToNextTimer();
+          await flushPromises();
+
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledTimes(1);
+          expect(tokenPricesService.fetchTokenPrices).toHaveBeenCalledWith({
+            assets: [
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000000',
+              },
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000001',
+              },
+              {
+                chainId,
+                tokenAddress: '0x0000000000000000000000000000000000000002',
+              },
+            ],
+            currency: nativeCurrency,
+          });
+
+          expect(controller.state.marketData).toStrictEqual({
+            [chainId]: {
+              '0x0000000000000000000000000000000000000000':
+                expect.objectContaining({
+                  currency: nativeCurrency,
+                  price: 0.001,
+                }),
+              '0x0000000000000000000000000000000000000001':
+                expect.objectContaining({
+                  currency: nativeCurrency,
+                  price: 0.002,
+                }),
+              '0x0000000000000000000000000000000000000002':
+                expect.objectContaining({
+                  currency: nativeCurrency,
+                  price: 0.003,
+                }),
+            },
+          });
+        },
+      );
     });
 
-    const controller = new TokenRatesController(
-      {
-        onTokensStateChange,
-        onNetworkStateChange: sinon.stub(),
-        onCurrencyRateStateChange: sinon.stub(),
-      },
-      { interval: 10, chainId: '1', nativeCurrency: 'ETH' },
-    );
+    it('does not fetch when disabled', async () => {
+      jest.useFakeTimers();
+      const chainId = '0x1';
 
-    expect(controller.state.contractExchangeRates).toStrictEqual({});
+      await withController(
+        {
+          options: {
+            disabled: true,
+          },
+        },
+        async ({ controller, triggerTokensStateChange }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
 
-    // eslint-disable-next-line @typescript-eslint/no-non-null-assertion
-    await tokenStateChangeListener!({
-      detectedTokens: [
-        {
-          address: '0x02',
-          decimals: 18,
-          image: undefined,
-          symbol: 'bar',
-          isERC721: false,
+          triggerTokensStateChange({
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+            allDetectedTokens: {},
+            allIgnoredTokens: {},
+          });
+
+          jest.advanceTimersToNextTimer();
+          await flushPromises();
+
+          expect(controller.updateExchangeRates).not.toHaveBeenCalled();
         },
-        {
-          address: '0x03',
-          decimals: 18,
-          image: undefined,
-          symbol: 'bazz',
-          isERC721: false,
-        },
-      ],
-      tokens: [],
+      );
     });
 
-    await controller.updateExchangeRates();
+    it('does not fetch when isDeprecated returns true', async () => {
+      jest.useFakeTimers();
+      const chainId = '0x1';
 
-    expect(controller.state.contractExchangeRates).toStrictEqual({
-      '0x02': 0.001,
-      '0x03': 0.002,
+      await withController(
+        {
+          options: {
+            isDeprecated: () => true,
+          },
+        },
+        async ({ controller, triggerTokensStateChange }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+
+          triggerTokensStateChange({
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+            allDetectedTokens: {},
+            allIgnoredTokens: {},
+          });
+
+          jest.advanceTimersToNextTimer();
+          await flushPromises();
+
+          expect(controller.updateExchangeRates).not.toHaveBeenCalled();
+        },
+      );
+    });
+
+    it('does not include chains when tokens are not updated', async () => {
+      jest.useFakeTimers();
+      const chainId = '0x1';
+
+      await withController(
+        {
+          mockTokensControllerState: {
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+            allDetectedTokens: {},
+            allIgnoredTokens: {},
+          },
+        },
+        async ({ controller, triggerTokensStateChange }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+
+          triggerTokensStateChange({
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+            allDetectedTokens: {},
+            allIgnoredTokens: {},
+          });
+
+          jest.advanceTimersToNextTimer();
+          await flushPromises();
+
+          expect(controller.updateExchangeRates).toHaveBeenCalledWith([]);
+        },
+      );
+    });
+
+    it('does not include chains with no network configuration', async () => {
+      jest.useFakeTimers();
+      const chainId = '0x1';
+
+      await withController(
+        {
+          mockNetworkState: {
+            networkConfigurationsByChainId: {},
+          },
+        },
+        async ({ controller, triggerTokensStateChange }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+
+          triggerTokensStateChange({
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+            allDetectedTokens: {},
+            allIgnoredTokens: {},
+          });
+
+          jest.advanceTimersToNextTimer();
+          await flushPromises();
+
+          expect(controller.updateExchangeRates).toHaveBeenCalledWith([]);
+        },
+      );
+    });
+  });
+
+  describe('NetworkController:stateChange', () => {
+    it('remove state from deleted networks', async () => {
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
+
+      await withController(
+        {
+          options: {
+            disabled: true,
+            state: {
+              marketData: {
+                [chainId]: {
+                  '0x0000000000000000000000000000000000000000': {
+                    currency: nativeCurrency,
+                    price: 0.001,
+                  } as unknown as MarketDataDetails,
+                },
+                '0x2': {
+                  '0x0000000000000000000000000000000000000000': {
+                    currency: nativeCurrency,
+                    price: 0.001,
+                  } as unknown as MarketDataDetails,
+                },
+              },
+            },
+          },
+        },
+        async ({ controller, triggerNetworkStateChange }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+
+          triggerNetworkStateChange(
+            {
+              ...getDefaultNetworkControllerState(),
+              networkConfigurationsByChainId: {
+                [chainId]: {
+                  chainId,
+                  nativeCurrency,
+                } as unknown as NetworkConfiguration,
+              },
+            },
+            [
+              {
+                op: 'remove',
+                path: ['networkConfigurationsByChainId', chainId],
+              },
+            ],
+          );
+
+          jest.advanceTimersToNextTimer();
+          await flushPromises();
+
+          expect(controller.state.marketData).toStrictEqual({
+            '0x2': {
+              '0x0000000000000000000000000000000000000000': {
+                currency: nativeCurrency,
+                price: 0.001,
+              } as unknown as MarketDataDetails,
+            },
+          });
+        },
+      );
+    });
+
+    it('clears marketData when isDeprecated returns true', async () => {
+      const chainId = '0x1';
+      const nativeCurrency = 'ETH';
+      const initialMarketData = {
+        [chainId]: {
+          '0x0000000000000000000000000000000000000000': {
+            currency: nativeCurrency,
+            price: 0.001,
+          } as unknown as MarketDataDetails,
+        },
+      };
+
+      await withController(
+        {
+          options: {
+            isDeprecated: () => true,
+            state: { marketData: initialMarketData },
+          },
+        },
+        async ({ controller, triggerNetworkStateChange }) => {
+          triggerNetworkStateChange(
+            {
+              ...getDefaultNetworkControllerState(),
+              networkConfigurationsByChainId: {},
+            },
+            [
+              {
+                op: 'remove',
+                path: ['networkConfigurationsByChainId', chainId],
+              },
+            ],
+          );
+
+          await flushPromises();
+
+          expect(controller.state.marketData).toStrictEqual({});
+        },
+      );
+    });
+  });
+
+  describe('enable', () => {
+    it('enables events', async () => {
+      jest.useFakeTimers();
+
+      const chainId = '0x1';
+      await withController(
+        {
+          options: {
+            disabled: true,
+          },
+        },
+        async ({ controller, triggerTokensStateChange }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+
+          controller.enable();
+
+          triggerTokensStateChange({
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+            allDetectedTokens: {},
+            allIgnoredTokens: {},
+          });
+
+          jest.advanceTimersToNextTimer();
+          await flushPromises();
+
+          expect(controller.updateExchangeRates).toHaveBeenCalledWith([
+            {
+              chainId,
+              nativeCurrency: 'ETH',
+            },
+          ]);
+        },
+      );
+    });
+  });
+
+  describe('disable', () => {
+    it('disables events', async () => {
+      jest.useFakeTimers();
+
+      const chainId = '0x1';
+      await withController(
+        {
+          options: {
+            disabled: false,
+          },
+        },
+        async ({ controller, triggerTokensStateChange }) => {
+          jest.spyOn(controller, 'updateExchangeRates');
+
+          controller.disable();
+
+          triggerTokensStateChange({
+            allTokens: {
+              [chainId]: {
+                [defaultSelectedAddress]: [
+                  {
+                    address: '0x0000000000000000000000000000000000000001',
+                    decimals: 0,
+                    symbol: 'TOK1',
+                  },
+                ],
+              },
+            },
+            allDetectedTokens: {},
+            allIgnoredTokens: {},
+          });
+
+          jest.advanceTimersToNextTimer();
+          await flushPromises();
+
+          expect(controller.updateExchangeRates).not.toHaveBeenCalled();
+        },
+      );
+    });
+  });
+
+  describe('resetState', () => {
+    it('resets the state to default state', async () => {
+      const initialState: TokenRatesControllerState = {
+        marketData: {
+          [ChainId.mainnet]: {
+            '0x02': {
+              currency: 'ETH',
+              priceChange1d: 0,
+              pricePercentChange1d: 0,
+              tokenAddress: '0x02',
+              allTimeHigh: 4000,
+              allTimeLow: 900,
+              circulatingSupply: 2000,
+              dilutedMarketCap: 100,
+              high1d: 200,
+              low1d: 100,
+              marketCap: 1000,
+              marketCapPercentChange1d: 100,
+              price: 0.001,
+              pricePercentChange14d: 100,
+              pricePercentChange1h: 1,
+              pricePercentChange1y: 200,
+              pricePercentChange200d: 300,
+              pricePercentChange30d: 200,
+              pricePercentChange7d: 100,
+              totalVolume: 100,
+            },
+          },
+        },
+      };
+
+      await withController(
+        {
+          options: {
+            state: initialState,
+          },
+        },
+        ({ controller }) => {
+          expect(controller.state).toStrictEqual(initialState);
+
+          controller.resetState();
+
+          expect(controller.state).toStrictEqual({
+            marketData: {},
+          });
+        },
+      );
+    });
+  });
+
+  describe('metadata', () => {
+    it('includes expected state in debug snapshots', async () => {
+      await withController(({ controller }) => {
+        expect(
+          deriveStateFromMetadata(
+            controller.state,
+            controller.metadata,
+            'includeInDebugSnapshot',
+          ),
+        ).toMatchInlineSnapshot(`{}`);
+      });
+    });
+
+    it('includes expected state in state logs', async () => {
+      await withController(({ controller }) => {
+        expect(
+          deriveStateFromMetadata(
+            controller.state,
+            controller.metadata,
+            'includeInStateLogs',
+          ),
+        ).toMatchInlineSnapshot(`{}`);
+      });
+    });
+
+    it('persists expected state', async () => {
+      await withController(({ controller }) => {
+        expect(
+          deriveStateFromMetadata(
+            controller.state,
+            controller.metadata,
+            'persist',
+          ),
+        ).toMatchInlineSnapshot(`
+          {
+            "marketData": {},
+          }
+        `);
+      });
+    });
+
+    it('exposes expected state to UI', async () => {
+      await withController(({ controller }) => {
+        expect(
+          deriveStateFromMetadata(
+            controller.state,
+            controller.metadata,
+            'usedInUi',
+          ),
+        ).toMatchInlineSnapshot(`
+          {
+            "marketData": {},
+          }
+        `);
+      });
     });
   });
 });
+/**
+ * A callback for the `withController` helper function.
+ *
+ * @param args - The arguments.
+ * @param args.controller - The controller that the test helper created.
+ * @param args.controllerEvents - A collection of methods for dispatching mock
+ * events from external controllers.
+ */
+type WithControllerCallback<ReturnValue> = ({
+  controller,
+  triggerTokensStateChange,
+  triggerNetworkStateChange,
+}: {
+  controller: TokenRatesController;
+  triggerTokensStateChange: (state: TokensControllerState) => void;
+  triggerNetworkStateChange: (state: NetworkState, patches?: Patch[]) => void;
+}) => Promise<ReturnValue> | ReturnValue;
+
+type WithControllerOptions = {
+  options?: Partial<ConstructorParameters<typeof TokenRatesController>[0]>;
+  mockNetworkClientConfigurationsByNetworkClientId?: Record<
+    NetworkClientId,
+    NetworkClientConfiguration
+  >;
+  mockTokensControllerState?: Partial<TokensControllerState>;
+  mockNetworkState?: Partial<NetworkState>;
+};
+
+type WithControllerArgs<ReturnValue> =
+  | [WithControllerCallback<ReturnValue>]
+  | [WithControllerOptions, WithControllerCallback<ReturnValue>];
+
+/**
+ * Builds a controller based on the given options, and calls the given function
+ * with that controller.
+ *
+ * @param args - Either a function, or an options bag + a function. The options
+ * bag is equivalent to the controller options; the function will be called
+ * with the built controller.
+ * @returns Whatever the callback returns.
+ */
+async function withController<ReturnValue>(
+  ...args: WithControllerArgs<ReturnValue>
+): Promise<ReturnValue> {
+  const [{ ...rest }, fn] = args.length === 2 ? args : [{}, args[0]];
+  const { options, mockTokensControllerState, mockNetworkState } = rest;
+  const messenger: RootMessenger = new Messenger({
+    namespace: MOCK_ANY_NAMESPACE,
+  });
+
+  const mockTokensState = jest.fn<TokensControllerState, []>();
+  messenger.registerActionHandler(
+    'TokensController:getState',
+    mockTokensState.mockReturnValue({
+      ...getDefaultTokensState(),
+      ...mockTokensControllerState,
+    }),
+  );
+
+  const networkStateMock = jest.fn<NetworkState, []>();
+  messenger.registerActionHandler(
+    'NetworkController:getState',
+    networkStateMock.mockReturnValue({
+      ...getDefaultNetworkControllerState(),
+      ...mockNetworkState,
+    }),
+  );
+
+  // Register NetworkEnablementController:getState handler
+  messenger.registerActionHandler(
+    'NetworkEnablementController:getState',
+    jest.fn().mockReturnValue({
+      enabledNetworkMap: {},
+      nativeAssetIdentifiers: {
+        'eip155:1': 'eip155:1/slip44:60',
+        'eip155:137': 'eip155:137/slip44:966',
+      },
+    }),
+  );
+
+  const controller = new TokenRatesController({
+    tokenPricesService: buildMockTokenPricesService(),
+    messenger: buildTokenRatesControllerMessenger(messenger),
+    ...options,
+  });
+  try {
+    return await fn({
+      controller,
+      triggerTokensStateChange: (state: TokensControllerState) => {
+        messenger.publish('TokensController:stateChange', state, []);
+      },
+      triggerNetworkStateChange: (
+        state: NetworkState,
+        patches: Patch[] = [],
+      ) => {
+        messenger.publish('NetworkController:stateChange', state, patches);
+      },
+    });
+  } finally {
+    controller.stopAllPolling();
+  }
+}
+
+/**
+ * Builds a mock token prices service.
+ *
+ * @param overrides - The properties of the token prices service you want to
+ * provide explicitly.
+ * @returns The built mock token prices service.
+ */
+function buildMockTokenPricesService(
+  overrides: Partial<AbstractTokenPricesService> = {},
+): AbstractTokenPricesService {
+  return {
+    async fetchTokenPrices() {
+      return [];
+    },
+    async fetchExchangeRates() {
+      return {};
+    },
+    validateChainIdSupported(_chainId: unknown): _chainId is Hex {
+      return true;
+    },
+    validateCurrencySupported(_currency: unknown): _currency is string {
+      return true;
+    },
+    setNativeAssetIdentifiers: jest.fn(),
+    ...overrides,
+  };
+}
+
+/**
+ * A version of the token prices service `fetchTokenPrices` method where the
+ * price of each given token is incremented by one.
+ *
+ * @param args - The arguments to this function.
+ * @param args.assets - The token addresses and chainIds.
+ * @param args.currency - The currency.
+ * @returns The token prices.
+ */
+async function fetchTokenPricesWithIncreasingPriceForEachToken<
+  Currency extends string,
+>({
+  assets,
+  currency,
+}: {
+  assets: { tokenAddress: Hex; chainId: Hex }[];
+  currency: Currency;
+}): Promise<EvmAssetWithMarketData<Hex, Currency>[]> {
+  return assets.map(({ tokenAddress, chainId }, i) => ({
+    tokenAddress,
+    chainId,
+    assetId: `${KnownCaipNamespace.Eip155}:1/${
+      tokenAddress === ZERO_ADDRESS
+        ? 'slip44:60'
+        : `erc20:${tokenAddress.toLowerCase()}`
+    }` as CaipAssetType,
+    currency,
+    pricePercentChange1d: 0,
+    priceChange1d: 0,
+    allTimeHigh: 4000,
+    allTimeLow: 900,
+    circulatingSupply: 2000,
+    dilutedMarketCap: 100,
+    high1d: 200,
+    low1d: 100,
+    marketCap: 1000,
+    marketCapPercentChange1d: 100,
+    price: (i + 1) / 1000,
+    pricePercentChange14d: 100,
+    pricePercentChange1h: 1,
+    pricePercentChange1y: 200,
+    pricePercentChange200d: 300,
+    pricePercentChange30d: 200,
+    pricePercentChange7d: 100,
+    totalVolume: 100,
+  }));
+}
+
+/**
+ * Constructs a checksum Ethereum address.
+ *
+ * @param number - The address as a decimal number.
+ * @returns The address as an 0x-prefixed ERC-55 mixed-case checksum address in
+ * hexadecimal format.
+ */
+function buildAddress(number: number) {
+  return toChecksumHexAddress(add0x(number.toString(16).padStart(40, '0')));
+}
+
+/**
+ * Constructs an object that satisfies the Token interface, filling in missing
+ * properties with defaults. This makes it possible to only specify properties
+ * that the test cares about.
+ *
+ * @param overrides - The properties that should be assigned to the new token.
+ * @returns The constructed token.
+ */
+function buildToken(overrides: Partial<Token> = {}) {
+  return {
+    address: buildAddress(1),
+    decimals: 0,
+    symbol: '',
+    aggregators: [],
+    ...overrides,
+  };
+}

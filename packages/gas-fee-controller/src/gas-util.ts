@@ -1,17 +1,19 @@
-import { BN } from 'ethereumjs-util';
 import {
   query,
   handleFetch,
   gweiDecToWEIBN,
   weiHexToGweiDec,
 } from '@metamask/controller-utils';
-import {
+import type EthQuery from '@metamask/eth-query';
+import BN from 'bn.js';
+
+import type {
   GasFeeEstimates,
   EthGasPriceEstimate,
   EstimatedGasFeeTimeBounds,
   unknownString,
   LegacyGasPriceEstimate,
-} from './GasFeeController';
+} from './GasFeeController.js';
 
 const makeClientIdHeader = (clientId: string) => ({ 'X-Client-Id': clientId });
 
@@ -23,7 +25,7 @@ const makeClientIdHeader = (clientId: string) => ({ 'X-Client-Id': clientId });
  */
 export function normalizeGWEIDecimalNumbers(n: string | number) {
   const numberAsWEIHex = gweiDecToWEIBN(n).toString(16);
-  const numberAsGWEI = weiHexToGweiDec(numberAsWEIHex).toString(10);
+  const numberAsGWEI = weiHexToGweiDec(numberAsWEIHex);
   return numberAsGWEI;
 }
 
@@ -116,7 +118,7 @@ export async function fetchLegacyGasPriceEstimates(
  * @returns A gas price estimate.
  */
 export async function fetchEthGasPriceEstimate(
-  ethQuery: any,
+  ethQuery: EthQuery,
 ): Promise<EthGasPriceEstimate> {
   const gasPrice = await query(ethQuery, 'gasPrice');
   return {

@@ -6,7 +6,9 @@
   "references": [
     { "path": "../base-controller" },
     { "path": "../controller-utils" },
-    { "path": "../network-controller" }
+    { "path": "../messenger" },
+    { "path": "../network-controller" },
+    { "path": "../polling-controller" }
   ],
   "include": ["../../types", "./src"]
 }

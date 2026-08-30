@@ -1,94 +1,277 @@
-import { EventEmitter } from 'events';
-import {
-  BaseController,
-  BaseConfig,
-  BaseState,
+import { BaseController } from '@metamask/base-controller';
+import type {
+  ControllerStateChangeEvent,
+  ControllerGetStateAction,
 } from '@metamask/base-controller';
+import type { ApprovalType } from '@metamask/controller-utils';
+import type {
+  Messenger,
+  EventConstraint,
+  ActionConstraint,
+} from '@metamask/messenger';
+import type { Json } from '@metamask/utils';
+// This package purposefully relies on Node's EventEmitter module.
+// eslint-disable-next-line import-x/no-nodejs-modules
+import { EventEmitter } from 'events';
+import type { Draft } from 'immer';
+import { v1 as random } from 'uuid';
+
+const stateMetadata = {
+  unapprovedMessages: {
+    includeInStateLogs: true,
+    persist: false,
+    includeInDebugSnapshot: false,
+    usedInUi: true,
+  },
+  unapprovedMessagesCount: {
+    includeInStateLogs: true,
+    persist: false,
+    includeInDebugSnapshot: false,
+    usedInUi: true,
+  },
+};
+
+const getDefaultState = () => ({
+  unapprovedMessages: {},
+  unapprovedMessagesCount: 0,
+});
 
 /**
- * @type OriginalRequest
- *
- * Represents the original request object for adding a message.
- * @property origin? - Is it is specified, represents the origin
+ * Represents the request adding a message.
  */
-export interface OriginalRequest {
+export type MessageRequest = {
+  id?: string | number;
   origin?: string;
-}
+  securityAlertResponse?: Record<string, Json>;
+};
 
 /**
- * @type Message
+ * Represents the request adding a message.
+ *
+ * @deprecated Please use `MessageRequest` instead.
+ */
+export type OriginalRequest = MessageRequest;
+
+/**
+ * @type AbstractMessage
  *
  * Represents and contains data about a signing type signature request.
+ *
  * @property id - An id to track and identify the message object
  * @property type - The json-prc signing method for which a signature request has been made.
  * A 'Message' which always has a signing type
  * @property rawSig - Raw data of the signature request
+ * @property securityProviderResponse - Response from a security provider, whether it is malicious or not
+ * @property metadata - Additional data for the message, for example external identifiers
  */
-export interface AbstractMessage {
+export type AbstractMessage = {
   id: string;
   time: number;
   status: string;
   type: string;
   rawSig?: string;
-}
+  securityProviderResponse?: Record<string, Json>;
+  securityAlertResponse?: Record<string, Json>;
+  metadata?: Json;
+  error?: string;
+};
 
 /**
- * @type MessageParams
+ * @type AbstractMessageParams
  *
  * Represents the parameters to pass to the signing method once the signature request is approved.
- * @property from - Address to sign this message from
+ * @property from - Address from which the message is processed
  * @property origin? - Added for request origin identification
+ * @property requestId? - Original request id
+ * @property deferSetAsSigned? - Whether to defer setting the message as signed immediately after the keyring is told to sign it
  */
-export interface AbstractMessageParams {
+export type AbstractMessageParams = {
   from: string;
   origin?: string;
-}
+  requestId?: string | number;
+  deferSetAsSigned?: boolean;
+};
 
 /**
  * @type MessageParamsMetamask
  *
  * Represents the parameters to pass to the signing method once the signature request is approved
  * plus data added by MetaMask.
+ *
  * @property metamaskId - Added for tracking and identification within MetaMask
- * @property from - Address to sign this message from
+ * @property from - Address from which the message is processed
  * @property origin? - Added for request origin identification
  */
-export interface AbstractMessageParamsMetamask extends AbstractMessageParams {
+export type AbstractMessageParamsMetamask = AbstractMessageParams & {
   metamaskId?: string;
-}
+};
 
 /**
  * @type MessageManagerState
  *
  * Message Manager state
+ *
  * @property unapprovedMessages - A collection of all Messages in the 'unapproved' state
  * @property unapprovedMessagesCount - The count of all Messages in this.unapprovedMessages
  */
-export interface MessageManagerState<M extends AbstractMessage>
-  extends BaseState {
-  unapprovedMessages: { [key: string]: M };
+export type MessageManagerState<Message extends AbstractMessage> = {
+  unapprovedMessages: Record<string, Message>;
   unapprovedMessagesCount: number;
-}
+};
+
+export type UpdateBadgeEvent<Namespace extends string> = {
+  type: `${Namespace}:updateBadge`;
+  payload: [];
+};
+
+/**
+ * A function for verifying a message, whether it is malicious or not
+ */
+export type SecurityProviderRequest = (
+  requestData: AbstractMessage,
+  messageType: string,
+) => Promise<Json>;
+
+/**
+ * AbstractMessageManager constructor options.
+ *
+ * @property additionalFinishStatuses - Optional list of statuses that are accepted to emit a finished event.
+ * @property messenger - Controller messaging system.
+ * @property name - The name of the manager.
+ * @property securityProviderRequest - A function for verifying a message, whether it is malicious or not.
+ * @property state - Initial state to set on this controller.
+ */
+export type AbstractMessageManagerOptions<
+  Name extends string,
+  Message extends AbstractMessage,
+  MessageManagerMessenger extends Messenger<
+    Name,
+    | ControllerGetStateAction<Name, MessageManagerState<Message>>
+    | ActionConstraint,
+    | ControllerStateChangeEvent<Name, MessageManagerState<Message>>
+    | UpdateBadgeEvent<Name>
+    | EventConstraint
+  >,
+> = {
+  additionalFinishStatuses?: string[];
+  messenger: MessageManagerMessenger;
+  name: Name;
+  securityProviderRequest?: SecurityProviderRequest;
+  state?: MessageManagerState<Message>;
+};
 
 /**
  * Controller in charge of managing - storing, adding, removing, updating - Messages.
  */
 export abstract class AbstractMessageManager<
-  M extends AbstractMessage,
-  P extends AbstractMessageParams,
-  PM extends AbstractMessageParamsMetamask,
-> extends BaseController<BaseConfig, MessageManagerState<M>> {
-  protected messages: M[];
+  Name extends string,
+  Message extends AbstractMessage,
+  Params extends AbstractMessageParams,
+  ParamsMetamask extends AbstractMessageParamsMetamask,
+  MessageManagerMessenger extends Messenger<
+    Name,
+    | ControllerGetStateAction<Name, MessageManagerState<Message>>
+    | ActionConstraint,
+    | ControllerStateChangeEvent<Name, MessageManagerState<Message>>
+    | UpdateBadgeEvent<Name>
+    | EventConstraint
+  >,
+> extends BaseController<
+  Name,
+  MessageManagerState<Message>,
+  MessageManagerMessenger
+> {
+  protected messages: Message[];
+
+  private readonly securityProviderRequest: SecurityProviderRequest | undefined;
+
+  private readonly additionalFinishStatuses: string[];
+
+  internalEvents = new EventEmitter();
+
+  constructor({
+    additionalFinishStatuses,
+    messenger,
+    name,
+    securityProviderRequest,
+    state = {} as MessageManagerState<Message>,
+  }: AbstractMessageManagerOptions<Name, Message, MessageManagerMessenger>) {
+    super({
+      messenger,
+      metadata: stateMetadata,
+      name,
+      state: {
+        ...getDefaultState(),
+        ...state,
+      },
+    });
+    this.messages = [];
+    this.securityProviderRequest = securityProviderRequest;
+    this.additionalFinishStatuses = additionalFinishStatuses ?? [];
+  }
+
+  /**
+   * Adds request props to the message params and returns a new messageParams object.
+   *
+   * @param messageParams - The messageParams to add the request props to.
+   * @param req - The original request object.
+   * @returns The messageParams with the request props added.
+   */
+  protected addRequestToMessageParams<
+    MessageParams extends AbstractMessageParams,
+  >(messageParams: MessageParams, req?: MessageRequest) {
+    const updatedMessageParams = {
+      ...messageParams,
+    };
+
+    if (req) {
+      updatedMessageParams.requestId = req.id;
+      updatedMessageParams.origin = req.origin;
+    }
+
+    return updatedMessageParams;
+  }
+
+  /**
+   * Creates a new Message with a random id and an 'unapproved' status.
+   *
+   * @param messageParams - The messageParams to add the request props to.
+   * @param type - The approval type of the message.
+   * @param req - The original request object.
+   * @returns The new unapproved message for a specified type.
+   */
+  protected createUnapprovedMessage<
+    MessageParams extends AbstractMessageParams,
+  >(messageParams: MessageParams, type: ApprovalType, req?: MessageRequest) {
+    const messageId = random();
+
+    return {
+      id: messageId,
+      messageParams,
+      securityAlertResponse: req?.securityAlertResponse,
+      status: 'unapproved',
+      time: Date.now(),
+      type,
+    };
+  }
 
   /**
    * Saves the unapproved messages, and their count to state.
    *
+   * @param emitUpdateBadge - Whether to emit the updateBadge event.
    */
-  protected saveMessageList() {
-    const unapprovedMessages = this.getUnapprovedMessages();
-    const unapprovedMessagesCount = this.getUnapprovedMessagesCount();
-    this.update({ unapprovedMessages, unapprovedMessagesCount });
-    this.hub.emit('updateBadge');
+  protected saveMessageList(emitUpdateBadge = true) {
+    this.update((state) => {
+      state.unapprovedMessages =
+        this.getUnapprovedMessages() as unknown as Record<
+          string,
+          Draft<Message>
+        >;
+      state.unapprovedMessagesCount = this.getUnapprovedMessagesCount();
+    });
+    if (emitUpdateBadge) {
+      this.messenger.publish(`${this.name}:updateBadge` as const);
+    }
   }
 
   /**
@@ -100,13 +283,23 @@ export abstract class AbstractMessageManager<
   protected setMessageStatus(messageId: string, status: string) {
     const message = this.getMessage(messageId);
     if (!message) {
-      throw new Error(`${this.name}: Message not found for id: ${messageId}.`);
+      throw new Error(
+        `${this.name as string}: Message not found for id: ${messageId}.`,
+      );
     }
-    message.status = status;
-    this.updateMessage(message);
-    this.hub.emit(`${messageId}:${status}`, message);
-    if (status === 'rejected' || status === 'signed' || status === 'errored') {
-      this.hub.emit(`${messageId}:finished`, message);
+    const updatedMessage = {
+      ...message,
+      status,
+    };
+    this.updateMessage(updatedMessage);
+    this.internalEvents.emit(`${messageId}:${status}`, updatedMessage);
+    if (
+      status === 'rejected' ||
+      status === 'signed' ||
+      status === 'errored' ||
+      this.additionalFinishStatuses.includes(status)
+    ) {
+      this.internalEvents.emit(`${messageId}:finished`, updatedMessage);
     }
   }
 
@@ -115,43 +308,42 @@ export abstract class AbstractMessageManager<
    * Then saves the unapprovedMessage list to storage.
    *
    * @param message - A Message that will replace an existing Message (with the id) in this.messages.
+   * @param emitUpdateBadge - Whether to emit the updateBadge event.
    */
-  protected updateMessage(message: M) {
+  protected updateMessage(message: Message, emitUpdateBadge = true) {
     const index = this.messages.findIndex((msg) => message.id === msg.id);
     /* istanbul ignore next */
     if (index !== -1) {
       this.messages[index] = message;
     }
-    this.saveMessageList();
+    this.saveMessageList(emitUpdateBadge);
   }
 
   /**
-   * EventEmitter instance used to listen to specific message events
-   */
-  hub = new EventEmitter();
-
-  /**
-   * Name of this controller used during composition
-   */
-  override name = 'AbstractMessageManager';
-
-  /**
-   * Creates an AbstractMessageManager instance.
+   * Verifies a message is malicious or not by checking it against a security provider.
    *
-   * @param config - Initial options used to configure this controller.
-   * @param state - Initial state to set on this controller.
+   * @param message - The message to verify.
+   * @returns A promise that resolves to a secured message with additional security provider response data.
    */
-  constructor(
-    config?: Partial<BaseConfig>,
-    state?: Partial<MessageManagerState<M>>,
-  ) {
-    super(config, state);
-    this.defaultState = {
-      unapprovedMessages: {},
-      unapprovedMessagesCount: 0,
-    };
-    this.messages = [];
-    this.initialize();
+  private async securityCheck(message: Message): Promise<Message> {
+    if (this.securityProviderRequest) {
+      const securityProviderResponse = await this.securityProviderRequest(
+        message,
+        message.type,
+      );
+      return {
+        ...message,
+        securityProviderResponse,
+      };
+    }
+    return message;
+  }
+
+  clearUnapprovedMessages() {
+    this.update((state) => {
+      state.unapprovedMessages = {};
+      state.unapprovedMessagesCount = 0;
+    });
   }
 
   /**
@@ -171,10 +363,10 @@ export abstract class AbstractMessageManager<
   getUnapprovedMessages() {
     return this.messages
       .filter((message) => message.status === 'unapproved')
-      .reduce((result: { [key: string]: M }, message: M) => {
+      .reduce((result: Record<string, Message>, message) => {
         result[message.id] = message;
         return result;
-      }, {}) as { [key: string]: M };
+      }, {});
   }
 
   /**
@@ -183,8 +375,9 @@ export abstract class AbstractMessageManager<
    *
    * @param message - The Message to add to this.messages.
    */
-  addMessage(message: M) {
-    this.messages.push(message);
+  async addMessage(message: Message) {
+    const securedMessage = await this.securityCheck(message);
+    this.messages.push(securedMessage);
     this.saveMessageList();
   }
 
@@ -200,6 +393,15 @@ export abstract class AbstractMessageManager<
   }
 
   /**
+   * Returns all the messages.
+   *
+   * @returns An array of messages.
+   */
+  getAllMessages() {
+    return this.messages;
+  }
+
+  /**
    * Approves a Message. Sets the message status via a call to this.setMessageStatusApproved,
    * and returns a promise with any the message params modified for proper signing.
    *
@@ -207,7 +409,7 @@ export abstract class AbstractMessageManager<
    * plus data added by MetaMask.
    * @returns Promise resolving to the messageParams with the metamaskId property removed.
    */
-  approveMessage(messageParams: PM): Promise<P> {
+  approveMessage(messageParams: ParamsMetamask): Promise<Params> {
     // eslint-disable-next-line @typescript-eslint/ban-ts-comment
     // @ts-ignore
     this.setMessageStatusApproved(messageParams.metamaskId);
@@ -224,6 +426,16 @@ export abstract class AbstractMessageManager<
   }
 
   /**
+   * Sets message status to inProgress in order to allow users to use extension
+   * while waiting for a custodian signature.
+   *
+   * @param messageId - The id of the message to set to inProgress
+   */
+  setMessageStatusInProgress(messageId: string) {
+    this.setMessageStatus(messageId, 'inProgress');
+  }
+
+  /**
    * Sets a Message status to 'signed' via a call to this.setMessageStatus and updates
    * that Message in this.messages by adding the raw signature data of the signature
    * request to the Message.
@@ -232,14 +444,62 @@ export abstract class AbstractMessageManager<
    * @param rawSig - The raw data of the signature request.
    */
   setMessageStatusSigned(messageId: string, rawSig: string) {
+    this.setMessageStatusAndResult(messageId, rawSig, 'signed');
+  }
+
+  /**
+   * Sets the message via a call to this.setResult and updates status of the message.
+   *
+   * @param messageId - The id of the Message to sign.
+   * @param rawSig - The data to update rawSig in the message.
+   * @param status - The new message status.
+   */
+  setMessageStatusAndResult(messageId: string, rawSig: string, status: string) {
+    this.setResult(messageId, rawSig);
+    this.setMessageStatus(messageId, status);
+  }
+
+  /**
+   * Sets the message result.
+   *
+   * @param messageId - The id of the Message to sign.
+   * @param result - The data to update result in the message.
+   */
+  setResult(messageId: string, result: string) {
     const message = this.getMessage(messageId);
     /* istanbul ignore if */
     if (!message) {
       return;
     }
-    message.rawSig = rawSig;
-    this.updateMessage(message);
-    this.setMessageStatus(messageId, 'signed');
+    this.updateMessage(
+      {
+        ...message,
+        rawSig: result,
+      },
+      false,
+    );
+  }
+
+  /**
+   * Sets the messsage metadata
+   *
+   * @param messageId - The id of the Message to update
+   * @param metadata - The data with which to replace the metadata property in the message
+   */
+  setMetadata(messageId: string, metadata: Json) {
+    const message = this.getMessage(messageId);
+    if (!message) {
+      throw new Error(
+        `${this.name as string}: Message not found for id: ${messageId}.`,
+      );
+    }
+    this.updateMessage(
+      {
+        ...message,
+        metadata,
+      },
+      false,
+    );
   }
 
   /**
@@ -249,7 +509,25 @@ export abstract class AbstractMessageManager<
    * @param messageParams - The messageParams to modify
    * @returns Promise resolving to the messageParams with the metamaskId property removed
    */
-  abstract prepMessageForSigning(messageParams: PM): Promise<P>;
+  abstract prepMessageForSigning(
+    messageParams: ParamsMetamask,
+  ): Promise<Params>;
+
+  /**
+   * Creates a new Message with an 'unapproved' status using the passed messageParams.
+   * this.addMessage is called to add the new Message to this.messages, and to save the
+   * unapproved Messages.
+   *
+   * @param messageParams - Message parameters for the message to add
+   * @param req - The original request object possibly containing the origin.
+   * @param version? - The version of the JSON RPC protocol the request is using.
+   * @returns The id of the newly created message.
+   */
+  abstract addUnapprovedMessage(
+    messageParams: ParamsMetamask,
+    request: MessageRequest,
+    version?: string,
+  ): Promise<string>;
 
   /**
    * Sets a Message status to 'rejected' via a call to this.setMessageStatus.
@@ -258,6 +536,51 @@ export abstract class AbstractMessageManager<
    */
   rejectMessage(messageId: string) {
     this.setMessageStatus(messageId, 'rejected');
+  }
+
+  /**
+   * Creates a promise which will resolve or reject when the message process is finished.
+   *
+   * @param messageParamsWithId - The params for the personal_sign call to be made after the message is approved.
+   * @param messageName - The name of the message
+   * @returns Promise resolving to the raw data of the signature request.
+   */
+  async waitForFinishStatus(
+    messageParamsWithId: AbstractMessageParamsMetamask,
+    messageName: string,
+  ): Promise<string> {
+    const { metamaskId: messageId, ...messageParams } = messageParamsWithId;
+    return new Promise((resolve, reject) => {
+      this.internalEvents.once(
+        `${messageId as string}:finished`,
+        (data: AbstractMessage) => {
+          switch (data.status) {
+            case 'signed':
+              return resolve(data.rawSig as string);
+            case 'rejected':
+              return reject(
+                new Error(
+                  `MetaMask ${messageName} Signature: User denied message signature.`,
+                ),
+              );
+            case 'errored':
+              return reject(
+                new Error(
+                  `MetaMask ${messageName} Signature: ${data.error as string}`,
+                ),
+              );
+            default:
+              return reject(
+                new Error(
+                  `MetaMask ${messageName} Signature: Unknown problem: ${JSON.stringify(
+                    messageParams,
+                  )}`,
+                ),
+              );
+          }
+        },
+      );
+    });
   }
 }
 

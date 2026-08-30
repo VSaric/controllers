@@ -3,8 +3,9 @@
  * https://jestjs.io/docs/configuration
  */
 
-const path = require('path');
 const merge = require('deepmerge');
+const path = require('path');
+
 const baseConfig = require('../../jest.config.packages');
 
 const displayName = path.basename(__dirname);
@@ -16,13 +17,13 @@ module.exports = merge(baseConfig, {
   // An object that configures minimum threshold enforcement for coverage results
   coverageThreshold: {
     global: {
-      branches: 68.05,
-      functions: 80.55,
-      lines: 69.82,
-      statements: 70.17,
+      branches: 86.41,
+      functions: 78.37,
+      lines: 91.02,
+      statements: 91.11,
     },
   },
 
   // We rely on `window` to make requests
-  testEnvironment: 'jsdom',
+  testEnvironment: '<rootDir>/jest.environment.js',
 });

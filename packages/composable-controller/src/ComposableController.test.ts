@@ -1,623 +1,731 @@
-import * as sinon from 'sinon';
-import type { Patch } from 'immer';
-import {
-  TokensController,
-  NftController,
-  AssetsContractController,
-} from '@metamask/assets-controllers';
-import {
-  AddressBookController,
-  AddressType,
-} from '@metamask/address-book-controller';
-import { EnsController } from '@metamask/ens-controller';
 import {
   BaseController,
-  BaseState,
-  BaseControllerV2,
-  ControllerMessenger,
-  RestrictedControllerMessenger,
+  deriveStateFromMetadata,
 } from '@metamask/base-controller';
-import { PreferencesController } from '@metamask/preferences-controller';
-import {
-  NetworkController,
-  NetworkControllerMessenger,
-  NetworkControllerStateChangeEvent,
-} from '@metamask/network-controller';
-import { NetworksChainId } from '@metamask/controller-utils';
+import type {
+  ControllerStateChangeEvent,
+  ControllerGetStateAction,
+  StateConstraint,
+} from '@metamask/base-controller';
+import { JsonRpcEngine } from '@metamask/json-rpc-engine';
+import { MOCK_ANY_NAMESPACE, Messenger } from '@metamask/messenger';
+import type {
+  MessengerActions,
+  MessengerEvents,
+  MockAnyNamespace,
+} from '@metamask/messenger';
+import type { Patch } from 'immer';
+
+import type {
+  ChildControllerStateChangeEvents,
+  ComposableControllerActions,
+  ComposableControllerEvents,
+} from './ComposableController.js';
 import {
   ComposableController,
-  ComposableControllerRestrictedMessenger,
-} from './ComposableController';
+  INVALID_CONTROLLER_ERROR,
+} from './ComposableController.js';
 
-// Mock BaseControllerV2 classes
+// Mock BaseController classes
+
+type RootMessenger = Messenger<
+  MockAnyNamespace,
+  MessengerActions<FooMessenger> | MessengerActions<QuzMessenger>,
+  MessengerEvents<FooMessenger> | MessengerEvents<QuzMessenger>
+>;
 
 type FooControllerState = {
   foo: string;
 };
+type FooControllerAction = ControllerGetStateAction<
+  'FooController',
+  FooControllerState
+>;
 type FooControllerEvent = {
   type: `FooController:stateChange`;
   payload: [FooControllerState, Patch[]];
 };
 
-type FooMessenger = RestrictedControllerMessenger<
+type FooMessenger = Messenger<
   'FooController',
-  never,
-  FooControllerEvent,
-  string,
-  never
+  FooControllerAction,
+  FooControllerEvent | QuzControllerEvent,
+  RootMessenger
 >;
 
 const fooControllerStateMetadata = {
   foo: {
     persist: true,
-    anonymous: true,
+    includeInDebugSnapshot: true,
+    usedInUi: false,
+    includeInStateLogs: false,
   },
 };
 
-class FooController extends BaseControllerV2<
+class FooController extends BaseController<
   'FooController',
   FooControllerState,
   FooMessenger
 > {
-  constructor(messagingSystem: FooMessenger) {
+  constructor(messenger: FooMessenger) {
     super({
-      messenger: messagingSystem,
+      messenger,
       metadata: fooControllerStateMetadata,
       name: 'FooController',
       state: { foo: 'foo' },
     });
   }
 
-  updateFoo(foo: string) {
+  updateFoo(foo: string): void {
     super.update((state) => {
       state.foo = foo;
     });
   }
 }
 
-// Mock BaseController classes
+type QuzControllerState = {
+  quz: string;
+};
+type QuzControllerAction = ControllerGetStateAction<
+  'QuzController',
+  QuzControllerState
+>;
+type QuzControllerEvent = {
+  type: `QuzController:stateChange`;
+  payload: [QuzControllerState, Patch[]];
+};
 
-interface BarControllerState extends BaseState {
-  bar: string;
-}
-class BarController extends BaseController<never, BarControllerState> {
-  defaultState = {
-    bar: 'bar',
-  };
+type QuzMessenger = Messenger<
+  'QuzController',
+  QuzControllerAction,
+  QuzControllerEvent,
+  RootMessenger
+>;
 
-  override name = 'BarController';
+const quzControllerStateMetadata = {
+  quz: {
+    persist: true,
+    includeInDebugSnapshot: true,
+    usedInUi: false,
+    includeInStateLogs: false,
+  },
+};
 
-  constructor() {
-    super();
-    this.initialize();
-  }
-
-  updateBar(bar: string) {
-    super.update({ bar });
-  }
-}
-
-const setupControllers = () => {
-  const mainMessenger = new ControllerMessenger<
-    never,
-    NetworkControllerStateChangeEvent
-  >();
-
-  const messenger: NetworkControllerMessenger = mainMessenger.getRestricted({
-    name: 'NetworkController',
-    allowedEvents: ['NetworkController:stateChange'],
-    allowedActions: [],
-  });
-
-  const composableMessenger: ComposableControllerRestrictedMessenger =
-    mainMessenger.getRestricted({
-      name: 'ComposableController',
-      allowedEvents: ['NetworkController:stateChange'],
-      allowedActions: [],
+class QuzController extends BaseController<
+  'QuzController',
+  QuzControllerState,
+  QuzMessenger
+> {
+  constructor(messenger: QuzMessenger) {
+    super({
+      messenger,
+      metadata: quzControllerStateMetadata,
+      name: 'QuzController',
+      state: { quz: 'quz' },
     });
+  }
 
-  const networkController = new NetworkController({
-    messenger,
-    infuraProjectId: 'potato',
-  });
-  const preferencesController = new PreferencesController();
+  updateQuz(quz: string): void {
+    super.update((state) => {
+      state.quz = quz;
+    });
+  }
+}
 
-  const assetContractController = new AssetsContractController({
-    onPreferencesStateChange: (listener) =>
-      preferencesController.subscribe(listener),
-    onNetworkStateChange: (listener) =>
-      messenger.subscribe('NetworkController:stateChange', listener),
-  });
+type ComposableControllerMessenger<State extends StateConstraint> = Messenger<
+  'ComposableController',
+  ControllerGetStateAction<'ComposableController', State>,
+  | ControllerStateChangeEvent<'ComposableController', State>
+  | FooControllerEvent,
+  RootMessenger
+>;
 
-  const nftController = new NftController({
-    onPreferencesStateChange: (listener) =>
-      preferencesController.subscribe(listener),
-    onNetworkStateChange: (listener) =>
-      messenger.subscribe('NetworkController:stateChange', listener),
-    getERC721AssetName: assetContractController.getERC721AssetName.bind(
-      assetContractController,
-    ),
-    getERC721AssetSymbol: assetContractController.getERC721AssetSymbol.bind(
-      assetContractController,
-    ),
-    getERC721TokenURI: assetContractController.getERC721TokenURI.bind(
-      assetContractController,
-    ),
-    getERC721OwnerOf: assetContractController.getERC721OwnerOf.bind(
-      assetContractController,
-    ),
-    getERC1155BalanceOf: assetContractController.getERC1155BalanceOf.bind(
-      assetContractController,
-    ),
-    getERC1155TokenURI: assetContractController.getERC1155TokenURI.bind(
-      assetContractController,
-    ),
-    onNftAdded: jest.fn(),
-  });
-
-  const tokensController = new TokensController({
-    onPreferencesStateChange: (listener) =>
-      preferencesController.subscribe(listener),
-    onNetworkStateChange: (listener) =>
-      messenger.subscribe('NetworkController:stateChange', listener),
-  });
-
-  return {
-    messenger,
-    composableMessenger,
-    networkController,
-    preferencesController,
-    assetContractController,
-    nftController,
-    tokensController,
-  };
+type ControllersMap = {
+  /* eslint-disable @typescript-eslint/naming-convention */
+  FooController: FooController;
+  QuzController: QuzController;
+  /* eslint-enable @typescript-eslint/naming-convention */
 };
 
 describe('ComposableController', () => {
-  afterEach(() => {
-    sinon.restore();
-  });
-
   describe('BaseController', () => {
     it('should compose controller state', () => {
-      const {
-        messenger,
-        composableMessenger,
-        networkController,
-        assetContractController,
-        nftController,
-        tokensController,
-        preferencesController,
-      } = setupControllers();
-
-      const controller = new ComposableController(
-        [
-          new AddressBookController(),
-          nftController,
-          assetContractController,
-          new EnsController(),
-          networkController,
-          preferencesController,
-          tokensController,
-        ],
-        composableMessenger,
-      );
-
-      expect(controller.state).toStrictEqual({
-        AddressBookController: { addressBook: {} },
-        AssetsContractController: {},
-        NftController: {
-          allNftContracts: {},
-          allNfts: {},
-          ignoredNfts: [],
-        },
-        TokensController: {
-          allTokens: {},
-          ignoredTokens: [],
-          allIgnoredTokens: {},
-          suggestedAssets: [],
-          tokens: [],
-          detectedTokens: [],
-          allDetectedTokens: {},
-        },
-        EnsController: {
-          ensEntries: {},
-        },
-        NetworkController: {
-          network: 'loading',
-          isCustomNetwork: false,
-          properties: { isEIP1559Compatible: false },
-          providerConfig: { type: 'mainnet', chainId: NetworksChainId.mainnet },
-        },
-        PreferencesController: {
-          featureFlags: {},
-          frequentRpcList: [],
-          identities: {},
-          ipfsGateway: 'https://ipfs.io/ipfs/',
-          lostIdentities: {},
-          selectedAddress: '',
-          useTokenDetection: true,
-          useNftDetection: false,
-          openSeaEnabled: false,
-        },
-      });
-
-      messenger.clearEventSubscriptions('NetworkController:stateChange');
-    });
-
-    it('should compose flat controller state', () => {
-      const {
-        messenger,
-        composableMessenger,
-        networkController,
-        assetContractController,
-        nftController,
-        tokensController,
-        preferencesController,
-      } = setupControllers();
-
-      const controller = new ComposableController(
-        [
-          new AddressBookController(),
-          nftController,
-          assetContractController,
-          new EnsController(),
-          networkController,
-          preferencesController,
-          tokensController,
-        ],
-        composableMessenger,
-      );
-      expect(controller.flatState).toStrictEqual({
-        addressBook: {},
-        allNftContracts: {},
-        allNfts: {},
-        allTokens: {},
-        ensEntries: {},
-        featureFlags: {},
-        frequentRpcList: [],
-        identities: {},
-        ignoredNfts: [],
-        ignoredTokens: [],
-        allIgnoredTokens: {},
-        detectedTokens: [],
-        allDetectedTokens: {},
-        ipfsGateway: 'https://ipfs.io/ipfs/',
-        lostIdentities: {},
-        network: 'loading',
-        isCustomNetwork: false,
-        properties: { isEIP1559Compatible: false },
-        providerConfig: { type: 'mainnet', chainId: NetworksChainId.mainnet },
-        selectedAddress: '',
-        useTokenDetection: true,
-        useNftDetection: false,
-        openSeaEnabled: false,
-        suggestedAssets: [],
-        tokens: [],
-      });
-
-      messenger.clearEventSubscriptions('NetworkController:stateChange');
-    });
-
-    it('should set initial state', () => {
-      const state = {
-        addressBook: {
-          '0x1': {
-            '0x1234': {
-              address: 'bar',
-              chainId: '1',
-              isEns: false,
-              memo: '',
-              name: 'foo',
-              addressType: AddressType.unknown,
-            },
-          },
-        },
+      type ComposableControllerState = {
+        /* eslint-disable @typescript-eslint/naming-convention */
+        QuzController: QuzControllerState;
+        FooController: FooControllerState;
+        /* eslint-enable @typescript-eslint/naming-convention */
       };
-      const controller = new ComposableController([
-        new AddressBookController(undefined, state),
-      ]);
-      expect(controller.state).toStrictEqual({ AddressBookController: state });
+      const messenger: RootMessenger = new Messenger({
+        namespace: MOCK_ANY_NAMESPACE,
+      });
+      const fooMessenger: FooMessenger = new Messenger({
+        namespace: 'FooController',
+        parent: messenger,
+      });
+      messenger.delegate({
+        messenger: fooMessenger,
+        events: ['QuzController:stateChange'],
+      });
+      const quzMessenger: QuzMessenger = new Messenger({
+        namespace: 'QuzController',
+        parent: messenger,
+      });
+      const fooController = new FooController(fooMessenger);
+      const quzController = new QuzController(quzMessenger);
+
+      const composableControllerMessenger = new Messenger<
+        'ComposableController',
+        never,
+        FooControllerEvent | QuzControllerEvent,
+        RootMessenger
+      >({
+        namespace: 'ComposableController',
+        parent: messenger,
+      });
+      messenger.delegate({
+        messenger: composableControllerMessenger,
+        events: ['FooController:stateChange', 'QuzController:stateChange'],
+      });
+      const composableController = new ComposableController<
+        ComposableControllerState,
+        Pick<ControllersMap, keyof ComposableControllerState>
+      >({
+        controllers: {
+          FooController: fooController,
+          QuzController: quzController,
+        },
+        messenger: composableControllerMessenger,
+      });
+      expect(composableController.state).toStrictEqual({
+        FooController: { foo: 'foo' },
+        QuzController: { quz: 'quz' },
+      });
     });
 
     it('should notify listeners of nested state change', () => {
-      const addressBookController = new AddressBookController();
-      const controller = new ComposableController([addressBookController]);
-      const listener = sinon.stub();
-      controller.subscribe(listener);
-      addressBookController.set(
-        '0x32Be343B94f860124dC4fEe278FDCBD38C102D88',
-        'foo',
+      type ComposableControllerState = {
+        /* eslint-disable @typescript-eslint/naming-convention */
+        FooController: FooControllerState;
+        /* eslint-enable @typescript-eslint/naming-convention */
+      };
+      const messenger = new Messenger<
+        MockAnyNamespace,
+        | FooControllerAction
+        | ComposableControllerActions<ComposableControllerState>,
+        | FooControllerEvent
+        | ComposableControllerEvents<ComposableControllerState>
+      >({
+        namespace: MOCK_ANY_NAMESPACE,
+      });
+      const fooControllerMessenger = new Messenger<
+        'FooController',
+        FooControllerAction,
+        FooControllerEvent,
+        typeof messenger
+      >({
+        namespace: 'FooController',
+        parent: messenger,
+      });
+      const fooController = new FooController(fooControllerMessenger);
+      const composableControllerMessenger: ComposableControllerMessenger<ComposableControllerState> =
+        new Messenger({
+          namespace: 'ComposableController',
+          parent: messenger,
+        });
+      messenger.delegate({
+        messenger: composableControllerMessenger,
+        events: ['FooController:stateChange'],
+      });
+      // eslint-disable-next-line no-new
+      new ComposableController<
+        ComposableControllerState,
+        Pick<ControllersMap, keyof ComposableControllerState>
+      >({
+        controllers: {
+          FooController: fooController,
+        },
+        messenger: composableControllerMessenger,
+      });
+
+      const listener = jest.fn();
+      composableControllerMessenger.subscribe(
+        'ComposableController:stateChange',
+        listener,
       );
-      expect(listener.calledOnce).toBe(true);
-      expect(listener.getCall(0).args[0]).toStrictEqual({
-        AddressBookController: {
-          addressBook: {
-            1: {
-              '0x32Be343B94f860124dC4fEe278FDCBD38C102D88': {
-                address: '0x32Be343B94f860124dC4fEe278FDCBD38C102D88',
-                chainId: '1',
-                isEns: false,
-                memo: '',
-                name: 'foo',
-                addressType: AddressType.unknown,
-              },
-            },
+      fooController.updateFoo('qux');
+
+      expect(listener).toHaveBeenCalledTimes(1);
+      expect(listener.mock.calls[0][0]).toStrictEqual({
+        FooController: {
+          foo: 'qux',
+        },
+      });
+    });
+  });
+
+  it('should notify listeners of BaseController state change', () => {
+    type ComposableControllerState = {
+      /* eslint-disable @typescript-eslint/naming-convention */
+      QuzController: QuzControllerState;
+      FooController: FooControllerState;
+      /* eslint-enable @typescript-eslint/naming-convention */
+    };
+    const messenger = new Messenger<
+      MockAnyNamespace,
+      | ComposableControllerActions<ComposableControllerState>
+      | QuzControllerAction
+      | FooControllerAction,
+      | ComposableControllerEvents<ComposableControllerState>
+      | ChildControllerStateChangeEvents<ComposableControllerState>
+    >({ namespace: MOCK_ANY_NAMESPACE });
+    const quzControllerMessenger = new Messenger<
+      'QuzController',
+      QuzControllerAction,
+      QuzControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'QuzController',
+      parent: messenger,
+    });
+    const quzController = new QuzController(quzControllerMessenger);
+    const fooControllerMessenger = new Messenger<
+      'FooController',
+      FooControllerAction,
+      FooControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'FooController',
+      parent: messenger,
+    });
+    const fooController = new FooController(fooControllerMessenger);
+    const composableControllerMessenger = new Messenger<
+      'ComposableController',
+      ComposableControllerActions<ComposableControllerState>,
+      | ComposableControllerEvents<ComposableControllerState>
+      | FooControllerEvent
+      | QuzControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'ComposableController',
+      parent: messenger,
+    });
+    messenger.delegate({
+      messenger: composableControllerMessenger,
+      events: ['QuzController:stateChange', 'FooController:stateChange'],
+    });
+    // eslint-disable-next-line no-new
+    new ComposableController<
+      ComposableControllerState,
+      Pick<ControllersMap, keyof ComposableControllerState>
+    >({
+      controllers: {
+        QuzController: quzController,
+        FooController: fooController,
+      },
+      messenger: composableControllerMessenger,
+    });
+
+    const listener = jest.fn();
+    messenger.subscribe('ComposableController:stateChange', listener);
+    fooController.updateFoo('qux');
+
+    expect(listener).toHaveBeenCalledTimes(1);
+    expect(listener.mock.calls[0][0]).toStrictEqual({
+      QuzController: {
+        quz: 'quz',
+      },
+      FooController: {
+        foo: 'qux',
+      },
+    });
+  });
+
+  it('should not throw if child state change event subscription fails', () => {
+    type ComposableControllerState = {
+      /* eslint-disable @typescript-eslint/naming-convention */
+      FooController: FooControllerState;
+      /* eslint-enable @typescript-eslint/naming-convention */
+    };
+    const messenger = new Messenger<
+      MockAnyNamespace,
+      | ComposableControllerActions<ComposableControllerState>
+      | FooControllerAction,
+      ComposableControllerEvents<ComposableControllerState> | FooControllerEvent
+    >({ namespace: MOCK_ANY_NAMESPACE });
+    const fooControllerMessenger = new Messenger<
+      'FooController',
+      FooControllerAction,
+      FooControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'FooController',
+      parent: messenger,
+    });
+    const fooController = new FooController(fooControllerMessenger);
+    const composableControllerMessenger = new Messenger<
+      'ComposableController',
+      ComposableControllerActions<ComposableControllerState>,
+      | ComposableControllerEvents<ComposableControllerState>
+      | FooControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'ComposableController',
+      parent: messenger,
+    });
+    messenger.delegate({
+      messenger: composableControllerMessenger,
+      events: ['FooController:stateChange'],
+    });
+    jest
+      .spyOn(composableControllerMessenger, 'subscribe')
+      .mockImplementation(() => {
+        throw new Error();
+      });
+    expect(
+      () =>
+        new ComposableController({
+          controllers: {
+            FooController: fooController,
           },
-        },
-      });
-    });
+          messenger: composableControllerMessenger,
+        }),
+    ).not.toThrow();
   });
 
-  describe('BaseControllerV2', () => {
-    it('should compose controller state', () => {
-      const controllerMessenger = new ControllerMessenger<
-        never,
-        FooControllerEvent
-      >();
-      const fooControllerMessenger = controllerMessenger.getRestricted<
-        'FooController',
-        never,
-        never
-      >({
-        name: 'FooController',
-      });
-      const fooController = new FooController(fooControllerMessenger);
-
-      const composableControllerMessenger = controllerMessenger.getRestricted<
-        'ComposableController',
-        never,
-        'FooController:stateChange'
-      >({
-        name: 'ComposableController',
-        allowedEvents: ['FooController:stateChange'],
-      });
-      const composableController = new ComposableController(
-        [fooController],
-        composableControllerMessenger,
-      );
-      expect(composableController.state).toStrictEqual({
-        FooController: { foo: 'foo' },
-      });
+  it('should throw if controller messenger not provided', () => {
+    const messenger = new Messenger<
+      MockAnyNamespace,
+      QuzControllerAction | FooControllerAction,
+      QuzControllerEvent | FooControllerEvent
+    >({ namespace: MOCK_ANY_NAMESPACE });
+    const quzControllerMessenger = new Messenger<
+      'QuzController',
+      QuzControllerAction,
+      QuzControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'QuzController',
+      parent: messenger,
     });
-
-    it('should compose flat controller state', () => {
-      const controllerMessenger = new ControllerMessenger<
-        never,
-        FooControllerEvent
-      >();
-      const fooControllerMessenger = controllerMessenger.getRestricted<
-        'FooController',
-        never,
-        never
-      >({
-        name: 'FooController',
-      });
-      const fooController = new FooController(fooControllerMessenger);
-      const composableControllerMessenger = controllerMessenger.getRestricted<
-        'ComposableController',
-        never,
-        'FooController:stateChange'
-      >({
-        name: 'ComposableController',
-        allowedEvents: ['FooController:stateChange'],
-      });
-      const composableController = new ComposableController(
-        [fooController],
-        composableControllerMessenger,
-      );
-      expect(composableController.flatState).toStrictEqual({
-        foo: 'foo',
-      });
+    const quzController = new QuzController(quzControllerMessenger);
+    const fooControllerMessenger = new Messenger<
+      'FooController',
+      FooControllerAction,
+      FooControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'FooController',
+      parent: messenger,
     });
-
-    it('should notify listeners of nested state change', () => {
-      const controllerMessenger = new ControllerMessenger<
-        never,
-        FooControllerEvent
-      >();
-      const fooControllerMessenger = controllerMessenger.getRestricted<
-        'FooController',
-        never,
-        never
-      >({
-        name: 'FooController',
-      });
-      const fooController = new FooController(fooControllerMessenger);
-      const composableControllerMessenger = controllerMessenger.getRestricted<
-        'ComposableController',
-        never,
-        'FooController:stateChange'
-      >({
-        name: 'ComposableController',
-        allowedEvents: ['FooController:stateChange'],
-      });
-      const composableController = new ComposableController(
-        [fooController],
-        composableControllerMessenger,
-      );
-
-      const listener = sinon.stub();
-      composableController.subscribe(listener);
-      fooController.updateFoo('bar');
-
-      expect(listener.calledOnce).toBe(true);
-      expect(listener.getCall(0).args[0]).toStrictEqual({
-        FooController: {
-          foo: 'bar',
-        },
-      });
-    });
+    const fooController = new FooController(fooControllerMessenger);
+    expect(
+      () =>
+        // @ts-expect-error - Suppressing type error to test for runtime error handling
+        new ComposableController({
+          controllers: {
+            QuzController: quzController,
+            FooController: fooController,
+          },
+        }),
+    ).toThrow('Messaging system is required');
   });
 
-  describe('Mixed BaseController and BaseControllerV2', () => {
-    it('should compose controller state', () => {
-      const barController = new BarController();
-      const controllerMessenger = new ControllerMessenger<
-        never,
-        FooControllerEvent
-      >();
-      const fooControllerMessenger = controllerMessenger.getRestricted<
-        'FooController',
-        never,
-        never
-      >({
-        name: 'FooController',
-      });
-      const fooController = new FooController(fooControllerMessenger);
-      const composableControllerMessenger = controllerMessenger.getRestricted<
-        'ComposableController',
-        never,
-        'FooController:stateChange'
-      >({
-        name: 'ComposableController',
-        allowedEvents: ['FooController:stateChange'],
-      });
-      const composableController = new ComposableController(
-        [barController, fooController],
-        composableControllerMessenger,
-      );
-      expect(composableController.state).toStrictEqual({
-        BarController: { bar: 'bar' },
-        FooController: { foo: 'foo' },
-      });
+  it('should throw if composing a controller that does not extend from BaseController', () => {
+    type ComposableControllerState = {
+      /* eslint-disable @typescript-eslint/naming-convention */
+      FooController: FooControllerState;
+      /* eslint-enable @typescript-eslint/naming-convention */
+    };
+    const notController = new JsonRpcEngine();
+    const messenger = new Messenger<
+      MockAnyNamespace,
+      | ComposableControllerActions<ComposableControllerState>
+      | FooControllerAction,
+      ComposableControllerEvents<ComposableControllerState> | FooControllerEvent
+    >({ namespace: MOCK_ANY_NAMESPACE });
+    const fooControllerMessenger = new Messenger<
+      'FooController',
+      FooControllerAction,
+      FooControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'FooController',
+      parent: messenger,
     });
-
-    it('should compose flat controller state', () => {
-      const barController = new BarController();
-      const controllerMessenger = new ControllerMessenger<
-        never,
-        FooControllerEvent
-      >();
-      const fooControllerMessenger = controllerMessenger.getRestricted<
-        'FooController',
-        never,
-        never
-      >({
-        name: 'FooController',
-      });
-      const fooController = new FooController(fooControllerMessenger);
-      const composableControllerMessenger = controllerMessenger.getRestricted<
-        'ComposableController',
-        never,
-        'FooController:stateChange'
-      >({
-        name: 'ComposableController',
-        allowedEvents: ['FooController:stateChange'],
-      });
-      const composableController = new ComposableController(
-        [barController, fooController],
-        composableControllerMessenger,
-      );
-      expect(composableController.flatState).toStrictEqual({
-        bar: 'bar',
-        foo: 'foo',
-      });
+    const fooController = new FooController(fooControllerMessenger);
+    const composableControllerMessenger = new Messenger<
+      'ComposableController',
+      ComposableControllerActions<ComposableControllerState>,
+      | ComposableControllerEvents<ComposableControllerState>
+      | FooControllerEvent,
+      typeof messenger
+    >({
+      namespace: 'ComposableController',
+      parent: messenger,
     });
-
-    it('should notify listeners of BaseController state change', () => {
-      const barController = new BarController();
-      const controllerMessenger = new ControllerMessenger<
-        never,
-        FooControllerEvent
-      >();
-      const fooControllerMessenger = controllerMessenger.getRestricted<
-        'FooController',
-        never,
-        never
-      >({
-        name: 'FooController',
-      });
-      const fooController = new FooController(fooControllerMessenger);
-      const composableControllerMessenger = controllerMessenger.getRestricted<
-        'ComposableController',
-        never,
-        'FooController:stateChange'
-      >({
-        name: 'ComposableController',
-        allowedEvents: ['FooController:stateChange'],
-      });
-      const composableController = new ComposableController(
-        [barController, fooController],
-        composableControllerMessenger,
-      );
-
-      const listener = sinon.stub();
-      composableController.subscribe(listener);
-      barController.updateBar('foo');
-
-      expect(listener.calledOnce).toBe(true);
-      expect(listener.getCall(0).args[0]).toStrictEqual({
-        BarController: {
-          bar: 'foo',
-        },
-        FooController: {
-          foo: 'foo',
-        },
-      });
+    messenger.delegate({
+      messenger: composableControllerMessenger,
+      events: ['FooController:stateChange'],
     });
+    expect(
+      () =>
+        new ComposableController<
+          /* eslint-disable @typescript-eslint/naming-convention */
+          // @ts-expect-error - Suppressing type error to test for runtime error handling
+          ComposableControllerState & {
+            JsonRpcEngine: Record<string, unknown>;
+          },
+          {
+            JsonRpcEngine: typeof notController;
+            FooController: FooController;
+          }
+          /* eslint-enable @typescript-eslint/naming-convention */
+        >({
+          controllers: {
+            JsonRpcEngine: notController,
+            FooController: fooController,
+          },
+          messenger: composableControllerMessenger,
+        }),
+    ).toThrow(INVALID_CONTROLLER_ERROR);
+  });
 
-    it('should notify listeners of BaseControllerV2 state change', () => {
-      const barController = new BarController();
-      const controllerMessenger = new ControllerMessenger<
-        never,
-        FooControllerEvent
-      >();
-      const fooControllerMessenger = controllerMessenger.getRestricted<
+  describe('metadata', () => {
+    it('includes expected state in debug snapshots', () => {
+      type ComposableControllerState = {
+        /* eslint-disable @typescript-eslint/naming-convention */
+        FooController: FooControllerState;
+        /* eslint-enable @typescript-eslint/naming-convention */
+      };
+      const messenger = new Messenger<
+        MockAnyNamespace,
+        | ComposableControllerActions<ComposableControllerState>
+        | FooControllerAction,
+        | ComposableControllerEvents<ComposableControllerState>
+        | FooControllerEvent
+      >({ namespace: MOCK_ANY_NAMESPACE });
+      const fooControllerMessenger = new Messenger<
         'FooController',
-        never,
-        never
+        FooControllerAction,
+        FooControllerEvent,
+        typeof messenger
       >({
-        name: 'FooController',
+        namespace: 'FooController',
+        parent: messenger,
       });
       const fooController = new FooController(fooControllerMessenger);
-      const composableControllerMessenger = controllerMessenger.getRestricted<
+      const composableControllerMessenger = new Messenger<
         'ComposableController',
-        never,
-        'FooController:stateChange'
+        ComposableControllerActions<ComposableControllerState>,
+        | ComposableControllerEvents<ComposableControllerState>
+        | FooControllerEvent,
+        typeof messenger
       >({
-        name: 'ComposableController',
-        allowedEvents: ['FooController:stateChange'],
+        namespace: 'ComposableController',
+        parent: messenger,
       });
-      const composableController = new ComposableController(
-        [barController, fooController],
-        composableControllerMessenger,
-      );
-
-      const listener = sinon.stub();
-      composableController.subscribe(listener);
-      fooController.updateFoo('bar');
-
-      expect(listener.calledOnce).toBe(true);
-      expect(listener.getCall(0).args[0]).toStrictEqual({
-        BarController: {
-          bar: 'bar',
-        },
-        FooController: {
-          foo: 'bar',
-        },
+      messenger.delegate({
+        messenger: composableControllerMessenger,
+        events: ['FooController:stateChange'],
       });
-    });
-
-    it('should throw if controller messenger not provided', () => {
-      const barController = new BarController();
-      const controllerMessenger = new ControllerMessenger<
-        never,
-        FooControllerEvent
-      >();
-      const fooControllerMessenger = controllerMessenger.getRestricted<
-        'FooController',
-        never,
-        never
+      const controller = new ComposableController<
+        ComposableControllerState,
+        Pick<ControllersMap, keyof ComposableControllerState>
       >({
-        name: 'FooController',
+        controllers: {
+          FooController: fooController,
+        },
+        messenger: composableControllerMessenger,
       });
-      const fooController = new FooController(fooControllerMessenger);
+
       expect(
-        () => new ComposableController([barController, fooController]),
-      ).toThrow(
-        'Messaging system required if any BaseControllerV2 controllers are used',
-      );
+        deriveStateFromMetadata(
+          controller.state,
+          controller.metadata,
+          'includeInDebugSnapshot',
+        ),
+      ).toMatchInlineSnapshot(`
+        {
+          "FooController": {
+            "foo": "foo",
+          },
+        }
+      `);
+    });
+
+    it('includes expected state in state logs', () => {
+      type ComposableControllerState = {
+        /* eslint-disable @typescript-eslint/naming-convention */
+        FooController: FooControllerState;
+        /* eslint-enable @typescript-eslint/naming-convention */
+      };
+      const messenger = new Messenger<
+        MockAnyNamespace,
+        | ComposableControllerActions<ComposableControllerState>
+        | FooControllerAction,
+        | ComposableControllerEvents<ComposableControllerState>
+        | FooControllerEvent
+      >({ namespace: MOCK_ANY_NAMESPACE });
+      const fooControllerMessenger = new Messenger<
+        'FooController',
+        FooControllerAction,
+        FooControllerEvent,
+        typeof messenger
+      >({
+        namespace: 'FooController',
+        parent: messenger,
+      });
+      const fooController = new FooController(fooControllerMessenger);
+      const composableControllerMessenger = new Messenger<
+        'ComposableController',
+        ComposableControllerActions<ComposableControllerState>,
+        | ComposableControllerEvents<ComposableControllerState>
+        | FooControllerEvent,
+        typeof messenger
+      >({
+        namespace: 'ComposableController',
+        parent: messenger,
+      });
+      messenger.delegate({
+        messenger: composableControllerMessenger,
+        events: ['FooController:stateChange'],
+      });
+      const controller = new ComposableController<
+        ComposableControllerState,
+        Pick<ControllersMap, keyof ComposableControllerState>
+      >({
+        controllers: {
+          FooController: fooController,
+        },
+        messenger: composableControllerMessenger,
+      });
+
+      expect(
+        deriveStateFromMetadata(
+          controller.state,
+          controller.metadata,
+          'includeInStateLogs',
+        ),
+      ).toMatchInlineSnapshot(`{}`);
+    });
+
+    it('persists expected state', () => {
+      type ComposableControllerState = {
+        /* eslint-disable @typescript-eslint/naming-convention */
+        FooController: FooControllerState;
+        /* eslint-enable @typescript-eslint/naming-convention */
+      };
+      const messenger = new Messenger<
+        MockAnyNamespace,
+        | ComposableControllerActions<ComposableControllerState>
+        | FooControllerAction,
+        | ComposableControllerEvents<ComposableControllerState>
+        | FooControllerEvent
+      >({ namespace: MOCK_ANY_NAMESPACE });
+      const fooControllerMessenger = new Messenger<
+        'FooController',
+        FooControllerAction,
+        FooControllerEvent,
+        typeof messenger
+      >({
+        namespace: 'FooController',
+        parent: messenger,
+      });
+      const fooController = new FooController(fooControllerMessenger);
+      const composableControllerMessenger = new Messenger<
+        'ComposableController',
+        ComposableControllerActions<ComposableControllerState>,
+        | ComposableControllerEvents<ComposableControllerState>
+        | FooControllerEvent,
+        typeof messenger
+      >({
+        namespace: 'ComposableController',
+        parent: messenger,
+      });
+      messenger.delegate({
+        messenger: composableControllerMessenger,
+        events: ['FooController:stateChange'],
+      });
+      const controller = new ComposableController<
+        ComposableControllerState,
+        Pick<ControllersMap, keyof ComposableControllerState>
+      >({
+        controllers: {
+          FooController: fooController,
+        },
+        messenger: composableControllerMessenger,
+      });
+
+      expect(
+        deriveStateFromMetadata(
+          controller.state,
+          controller.metadata,
+          'persist',
+        ),
+      ).toMatchInlineSnapshot(`
+        {
+          "FooController": {
+            "foo": "foo",
+          },
+        }
+      `);
+    });
+
+    it('exposes expected state to UI', () => {
+      type ComposableControllerState = {
+        /* eslint-disable @typescript-eslint/naming-convention */
+        FooController: FooControllerState;
+        /* eslint-enable @typescript-eslint/naming-convention */
+      };
+      const messenger = new Messenger<
+        MockAnyNamespace,
+        | ComposableControllerActions<ComposableControllerState>
+        | FooControllerAction,
+        | ComposableControllerEvents<ComposableControllerState>
+        | FooControllerEvent
+      >({ namespace: MOCK_ANY_NAMESPACE });
+      const fooControllerMessenger = new Messenger<
+        'FooController',
+        FooControllerAction,
+        FooControllerEvent,
+        typeof messenger
+      >({
+        namespace: 'FooController',
+        parent: messenger,
+      });
+      const fooController = new FooController(fooControllerMessenger);
+      const composableControllerMessenger = new Messenger<
+        'ComposableController',
+        ComposableControllerActions<ComposableControllerState>,
+        | ComposableControllerEvents<ComposableControllerState>
+        | FooControllerEvent,
+        typeof messenger
+      >({
+        namespace: 'ComposableController',
+        parent: messenger,
+      });
+      messenger.delegate({
+        messenger: composableControllerMessenger,
+        events: ['FooController:stateChange'],
+      });
+      const controller = new ComposableController<
+        ComposableControllerState,
+        Pick<ControllersMap, keyof ComposableControllerState>
+      >({
+        controllers: {
+          FooController: fooController,
+        },
+        messenger: composableControllerMessenger,
+      });
+
+      expect(
+        deriveStateFromMetadata(
+          controller.state,
+          controller.metadata,
+          'usedInUi',
+        ),
+      ).toMatchInlineSnapshot(`{}`);
     });
   });
 });

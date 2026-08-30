@@ -1,22 +1,45 @@
-import * as sinon from 'sinon';
-import { ControllerMessenger } from '@metamask/base-controller';
+import { deriveStateFromMetadata } from '@metamask/base-controller';
 import {
-  NetworkController,
-  NetworkControllerGetEthQueryAction,
-  NetworkControllerGetProviderConfigAction,
-  NetworkControllerProviderConfigChangeEvent,
+  ChainId,
+  convertHexToDecimal,
+  toHex,
+} from '@metamask/controller-utils';
+import EthQuery from '@metamask/eth-query';
+import { Messenger, MOCK_ANY_NAMESPACE } from '@metamask/messenger';
+import type {
+  MessengerActions,
+  MessengerEvents,
+  MockAnyNamespace,
+} from '@metamask/messenger';
+import { NetworkController, NetworkStatus } from '@metamask/network-controller';
+import type {
+  NetworkControllerMessenger,
+  NetworkState,
+  ProviderProxy,
 } from '@metamask/network-controller';
+import type { Hex } from '@metamask/utils';
+import nock from 'nock';
+
+import { flushPromises } from '../../../tests/helpers.js';
 import {
-  GAS_ESTIMATE_TYPES,
-  GasFeeController,
+  buildCustomNetworkConfiguration,
+  buildCustomRpcEndpoint,
+} from '../../network-controller/tests/helpers.js';
+import determineGasFeeCalculations from './determineGasFeeCalculations.js';
+import {
+  fetchGasEstimates,
+  fetchLegacyGasPriceEstimates,
+  fetchEthGasPriceEstimate,
+  calculateTimeEstimate,
+} from './gas-util.js';
+import { GAS_ESTIMATE_TYPES, GasFeeController } from './GasFeeController.js';
+import type {
+  GasFeeMessenger,
   GasFeeState,
-  GasFeeStateChange,
   GasFeeStateEthGasPrice,
   GasFeeStateFeeMarket,
   GasFeeStateLegacy,
-  GetGasFeeState,
-} from './GasFeeController';
-import determineGasFeeCalculations from './determineGasFeeCalculations';
+} from './GasFeeController.js';
 
 jest.mock('./determineGasFeeCalculations');
 
@@ -28,50 +51,135 @@ const mockedDetermineGasFeeCalculations =
 
 const name = 'GasFeeController';
 
-type MainControllerMessenger = ControllerMessenger<
-  | GetGasFeeState
-  | NetworkControllerGetProviderConfigAction
-  | NetworkControllerGetEthQueryAction,
-  GasFeeStateChange | NetworkControllerProviderConfigChangeEvent
->;
+type AllGasFeeControllerActions = MessengerActions<GasFeeMessenger>;
+type AllGasFeeControllerEvents = MessengerEvents<GasFeeMessenger>;
 
-const getControllerMessenger = (): MainControllerMessenger => {
-  return new ControllerMessenger();
+type AllNetworkControllerActions = MessengerActions<NetworkControllerMessenger>;
+type AllNetworkControllerEvents = MessengerEvents<NetworkControllerMessenger>;
+
+type AllActions = AllGasFeeControllerActions | AllNetworkControllerActions;
+type AllEvents = AllGasFeeControllerEvents | AllNetworkControllerEvents;
+
+type RootMessenger = Messenger<MockAnyNamespace, AllActions, AllEvents>;
+
+const getRootMessenger = (): RootMessenger => {
+  const rootMessenger = new Messenger<
+    MockAnyNamespace,
+    MessengerActions<NetworkControllerMessenger>,
+    MessengerEvents<NetworkControllerMessenger>
+  >({ namespace: MOCK_ANY_NAMESPACE });
+
+  rootMessenger.registerActionHandler(
+    'RemoteFeatureFlagController:getState',
+    () => ({
+      remoteFeatureFlags: {
+        walletFrameworkRpcFailoverEnabled: false,
+      },
+      cacheTimestamp: 0,
+    }),
+  );
+
+  rootMessenger.registerActionHandler(
+    'ConfigRegistryController:getState',
+    () => ({
+      configs: { networks: {} },
+      lastFetched: 0,
+      etag: '',
+      version: '1',
+    }),
+  );
+
+  return rootMessenger;
 };
 
-const setupNetworkController = (
-  controllerMessenger: MainControllerMessenger,
-) => {
-  const networkMessenger = controllerMessenger.getRestricted({
-    name: 'NetworkController',
-    allowedEvents: ['NetworkController:providerConfigChange'],
-    allowedActions: [
-      'NetworkController:getProviderConfig',
-      'NetworkController:getEthQuery',
+const setupNetworkController = async ({
+  rootMessenger,
+  state,
+  initializeProvider = true,
+}: {
+  rootMessenger: RootMessenger;
+  state: Partial<NetworkState>;
+  initializeProvider?: boolean;
+}) => {
+  const networkControllerMessenger = new Messenger<
+    'NetworkController',
+    MessengerActions<NetworkControllerMessenger>,
+    MessengerEvents<NetworkControllerMessenger>,
+    typeof rootMessenger
+  >({
+    namespace: 'NetworkController',
+    parent: rootMessenger,
+    captureException: jest.fn(),
+  });
+
+  rootMessenger.delegate({
+    messenger: networkControllerMessenger,
+    actions: [
+      'ConfigRegistryController:getState',
+      'ConnectivityController:getState',
+      'RemoteFeatureFlagController:getState',
     ],
   });
 
-  const network = new NetworkController({
-    messenger: networkMessenger,
-    infuraProjectId: '123',
+  const infuraProjectId = '123';
+
+  const networkController = new NetworkController({
+    messenger: networkControllerMessenger,
+    state,
+    infuraProjectId,
+    getRpcServiceOptions: () => ({
+      fetch,
+      btoa,
+      isOffline: (): boolean => false,
+    }),
   });
 
-  return { network, networkMessenger };
+  nock('https://mainnet.infura.io')
+    .post(`/v3/${infuraProjectId}`, {
+      id: /^\d+$/u,
+      jsonrpc: '2.0',
+      method: 'eth_blockNumber',
+      params: [],
+    })
+    .reply(200, {
+      id: 1,
+      jsonrpc: '2.0',
+      result: '0x1',
+    })
+    .persist();
+
+  if (initializeProvider) {
+    // Call this without awaiting to simulate what the extension or mobile app
+    // might do
+    networkController.init();
+    // Ensure that the request for eth_getBlockByNumber made by the PollingBlockTracker
+    // inside the NetworkController goes through
+    await jest.advanceTimersToNextTimerAsync();
+  }
+
+  return networkController;
 };
 
-const getRestrictedMessenger = (
-  controllerMessenger: MainControllerMessenger,
-) => {
-  const messenger = controllerMessenger.getRestricted({
-    name,
-    allowedActions: [
-      'NetworkController:getProviderConfig',
-      'NetworkController:getEthQuery',
-    ],
-    allowedEvents: ['NetworkController:providerConfigChange'],
+const getGasFeeControllerMessenger = (rootMessenger: RootMessenger) => {
+  const gasFeeControllerMessenger = new Messenger<
+    'GasFeeController',
+    AllGasFeeControllerActions,
+    AllGasFeeControllerEvents,
+    typeof rootMessenger
+  >({
+    namespace: 'GasFeeController',
+    parent: rootMessenger,
   });
-
-  return messenger;
+  rootMessenger.delegate({
+    messenger: gasFeeControllerMessenger,
+    actions: [
+      'NetworkController:getState',
+      'NetworkController:getNetworkClientById',
+      'NetworkController:getEIP1559Compatibility',
+    ],
+    events: ['NetworkController:networkDidChange'],
+  });
+  return gasFeeControllerMessenger;
 };
 
 /**
@@ -174,8 +282,8 @@ function buildMockGasFeeStateEthGasPrice({
 }
 
 describe('GasFeeController', () => {
-  let clock: sinon.SinonFakeTimers;
   let gasFeeController: GasFeeController;
+  let networkController: NetworkController;
 
   /**
    * Builds an instance of GasFeeController for use in testing, and then makes it available in
@@ -183,6 +291,8 @@ describe('GasFeeController', () => {
    *
    * @param options - The options.
    * @param options.getChainId - Sets getChainId on the GasFeeController.
+   * @param options.getProvider - Sets getProvider on the GasFeeController.
+   * @param options.onNetworkDidChange - A function for registering an event handler for the
    * @param options.getIsEIP1559Compatible - Sets getCurrentNetworkEIP1559Compatibility on the
    * GasFeeController.
    * @param options.getCurrentNetworkLegacyGasAPICompatibility - Sets
@@ -190,8 +300,15 @@ describe('GasFeeController', () => {
    * @param options.legacyAPIEndpoint - Sets legacyAPIEndpoint on the GasFeeController.
    * @param options.EIP1559APIEndpoint - Sets EIP1559APIEndpoint on the GasFeeController.
    * @param options.clientId - Sets clientId on the GasFeeController.
+   * @param options.networkControllerState - State object to initialize
+   * NetworkController with.
+   * @param options.interval - The polling interval.
+   * @param options.state - The initial GasFeeController state
+   * @param options.initializeNetworkProvider - Whether to instruct the
+   * NetworkController to initialize its provider.
+   * @returns The root messenger, so tests can publish network events to it.
    */
-  function setupGasFeeController({
+  async function setupGasFeeController({
     getIsEIP1559Compatible = jest.fn().mockResolvedValue(true),
     getCurrentNetworkLegacyGasAPICompatibility = jest
       .fn()
@@ -200,49 +317,176 @@ describe('GasFeeController', () => {
     EIP1559APIEndpoint = 'http://eip-1559.endpoint/<chain_id>',
     clientId,
     getChainId,
+    getProvider = jest.fn(),
+    onNetworkDidChange,
+    networkControllerState = {},
+    state,
+    interval,
+    initializeNetworkProvider = true,
   }: {
-    getChainId?: jest.Mock<`0x${string}` | `${number}` | number>;
+    getChainId?: jest.Mock<Hex>;
+    getProvider?: jest.Mock<ProviderProxy>;
+    onNetworkDidChange?: jest.Mock<void>;
     getIsEIP1559Compatible?: jest.Mock<Promise<boolean>>;
     getCurrentNetworkLegacyGasAPICompatibility?: jest.Mock<boolean>;
     legacyAPIEndpoint?: string;
     EIP1559APIEndpoint?: string;
     clientId?: string;
+    networkControllerState?: Partial<NetworkState>;
+    state?: GasFeeState;
+    interval?: number;
+    initializeNetworkProvider?: boolean;
   } = {}) {
-    const controllerMessenger = getControllerMessenger();
-    setupNetworkController(controllerMessenger);
-    const messenger = getRestrictedMessenger(controllerMessenger);
+    const rootMessenger = getRootMessenger();
+    networkController = await setupNetworkController({
+      rootMessenger,
+      state: networkControllerState,
+      initializeProvider: initializeNetworkProvider,
+    });
+    const restrictedMessenger = getGasFeeControllerMessenger(rootMessenger);
     gasFeeController = new GasFeeController({
-      getProvider: jest.fn(),
+      getProvider,
       getChainId,
-      messenger,
+      onNetworkDidChange,
+      messenger: restrictedMessenger,
       getCurrentNetworkLegacyGasAPICompatibility,
-      getCurrentNetworkEIP1559Compatibility: getIsEIP1559Compatible, // change this for networkController.state.properties.isEIP1559Compatible ???
+      getCurrentNetworkEIP1559Compatibility: getIsEIP1559Compatible, // change this for networkDetails.state.networkDetails.isEIP1559Compatible ???
       legacyAPIEndpoint,
       EIP1559APIEndpoint,
+      state,
       clientId,
+      interval,
     });
+    return { rootMessenger };
   }
 
   beforeEach(() => {
-    clock = sinon.useFakeTimers();
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask'] });
     mockedDetermineGasFeeCalculations.mockResolvedValue(
       buildMockGasFeeStateFeeMarket(),
     );
   });
 
   afterEach(() => {
-    sinon.restore();
     gasFeeController.destroy();
-    jest.clearAllMocks();
+    const { blockTracker } = networkController.getProviderAndBlockTracker();
+    // TODO: Either fix this lint violation or explain why it's necessary to ignore.
+    // eslint-disable-next-line @typescript-eslint/no-floating-promises
+    blockTracker?.destroy();
+    jest.useRealTimers();
   });
 
   describe('constructor', () => {
-    beforeEach(() => {
-      setupGasFeeController();
+    beforeEach(async () => {
+      await setupGasFeeController();
     });
 
     it('should set the name of the controller to GasFeeController', () => {
       expect(gasFeeController.name).toBe(name);
+    });
+
+    describe('initialization-order independence', () => {
+      /**
+       * Builds a messenger whose NetworkController action handlers throw if
+       * called, so that a test can assert the constructor never reads from the
+       * NetworkController.
+       *
+       * @returns The messenger along with spies for its handlers.
+       */
+      const getMessengerWithThrowingNetworkHandlers = (): {
+        messenger: ReturnType<typeof getGasFeeControllerMessenger>;
+        getState: jest.Mock;
+        getNetworkClientById: jest.Mock;
+      } => {
+        const rootMessenger = getRootMessenger();
+        const getState = jest.fn(() => {
+          throw new Error('NetworkController:getState should not be called');
+        });
+        const getNetworkClientById = jest.fn(() => {
+          throw new Error(
+            'NetworkController:getNetworkClientById should not be called',
+          );
+        });
+        rootMessenger.registerActionHandler(
+          'NetworkController:getState',
+          getState,
+        );
+        rootMessenger.registerActionHandler(
+          'NetworkController:getNetworkClientById',
+          getNetworkClientById,
+        );
+        return {
+          messenger: getGasFeeControllerMessenger(rootMessenger),
+          getState,
+          getNetworkClientById,
+        };
+      };
+
+      it('does not read the chain ID or provider from the network when constructed without getChainId/onNetworkDidChange', () => {
+        const { messenger, getState, getNetworkClientById } =
+          getMessengerWithThrowingNetworkHandlers();
+        const getProvider = jest.fn(() => {
+          throw new Error('getProvider should not be called');
+        });
+
+        let controller: GasFeeController | undefined;
+        expect(() => {
+          controller = new GasFeeController({
+            messenger,
+            getProvider,
+            getCurrentNetworkLegacyGasAPICompatibility: jest
+              .fn()
+              .mockReturnValue(false),
+            getCurrentNetworkEIP1559Compatibility: jest
+              .fn()
+              .mockResolvedValue(true),
+            EIP1559APIEndpoint: 'http://eip-1559.endpoint/<chain_id>',
+          });
+        }).not.toThrow();
+
+        expect(getState).not.toHaveBeenCalled();
+        expect(getNetworkClientById).not.toHaveBeenCalled();
+        expect(getProvider).not.toHaveBeenCalled();
+
+        controller?.destroy();
+      });
+
+      it('does not read the chain ID or provider from the network when constructed with getChainId/onNetworkDidChange', () => {
+        const { messenger, getState, getNetworkClientById } =
+          getMessengerWithThrowingNetworkHandlers();
+        const getProvider = jest.fn(() => {
+          throw new Error('getProvider should not be called');
+        });
+        const getChainId = jest.fn(() => {
+          throw new Error('getChainId should not be called');
+        });
+        const onNetworkDidChange = jest.fn();
+
+        let controller: GasFeeController | undefined;
+        expect(() => {
+          controller = new GasFeeController({
+            messenger,
+            getProvider,
+            getChainId,
+            onNetworkDidChange,
+            getCurrentNetworkLegacyGasAPICompatibility: jest
+              .fn()
+              .mockReturnValue(false),
+            getCurrentNetworkEIP1559Compatibility: jest
+              .fn()
+              .mockResolvedValue(true),
+            EIP1559APIEndpoint: 'http://eip-1559.endpoint/<chain_id>',
+          });
+        }).not.toThrow();
+
+        expect(getState).not.toHaveBeenCalled();
+        expect(getNetworkClientById).not.toHaveBeenCalled();
+        expect(getProvider).not.toHaveBeenCalled();
+        expect(getChainId).not.toHaveBeenCalled();
+        expect(onNetworkDidChange).toHaveBeenCalledTimes(1);
+
+        controller?.destroy();
+      });
     });
   });
 
@@ -264,6 +508,55 @@ describe('GasFeeController', () => {
           });
         });
 
+        it('should call determineGasFeeCalculations correctly', async () => {
+          await setupGasFeeController({
+            getIsEIP1559Compatible: jest.fn().mockResolvedValue(false),
+            getCurrentNetworkLegacyGasAPICompatibility: jest
+              .fn()
+              .mockReturnValue(true),
+            legacyAPIEndpoint: 'https://some-legacy-endpoint/<chain_id>',
+            EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+            networkControllerState: {
+              networkConfigurationsByChainId: {
+                [toHex(1337)]: buildCustomNetworkConfiguration({
+                  chainId: toHex(1337),
+                  rpcEndpoints: [
+                    buildCustomRpcEndpoint({
+                      networkClientId: 'AAAA-BBBB-CCCC-DDDD',
+                    }),
+                  ],
+                }),
+              },
+              selectedNetworkClientId: 'AAAA-BBBB-CCCC-DDDD',
+            },
+            clientId: '99999',
+            // Currently initializing the provider overwrites the
+            // `selectedNetworkClientId` we specify above based on whatever
+            // `providerConfig` is. So we prevent the provider from being
+            // initialized to make this test pass. Once `providerConfig` is
+            // removed, then we don't need this anymore and
+            // `selectedNetworkClientId` should no longer be overwritten.
+            initializeNetworkProvider: false,
+          });
+
+          await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
+
+          expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith({
+            isEIP1559Compatible: false,
+            isLegacyGasAPICompatible: true,
+            fetchGasEstimates,
+            fetchGasEstimatesUrl: 'https://some-eip-1559-endpoint/1337',
+            fetchLegacyGasPriceEstimates,
+            fetchLegacyGasPriceEstimatesUrl:
+              'https://some-legacy-endpoint/1337',
+            fetchEthGasPriceEstimate,
+            calculateTimeEstimate,
+            clientId: '99999',
+            ethQuery: expect.any(EthQuery),
+            nonRPCGasFeeApisDisabled: false,
+          });
+        });
+
         it('should update the state with a fetched set of estimates', async () => {
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
 
@@ -273,8 +566,10 @@ describe('GasFeeController', () => {
         });
 
         it('should continue updating the state with all estimate data (including new time estimates because of a subsequent call to determineGasFeeCalculations) on a set interval', async () => {
+          const pollingInterval = 10000;
+          await setupGasFeeController({ interval: pollingInterval });
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
-          await clock.nextAsync();
+          await jest.advanceTimersByTimeAsync(pollingInterval);
 
           expect(gasFeeController.state).toMatchObject(
             mockDetermineGasFeeCalculationsReturnValues[1],
@@ -283,23 +578,65 @@ describe('GasFeeController', () => {
       });
 
       describe('and called with a previously unseen token', () => {
-        it('should call determineGasFeeCalculations', async () => {
-          setupGasFeeController();
+        it('should call determineGasFeeCalculations correctly', async () => {
+          await setupGasFeeController({
+            getIsEIP1559Compatible: jest.fn().mockResolvedValue(false),
+            getCurrentNetworkLegacyGasAPICompatibility: jest
+              .fn()
+              .mockReturnValue(true),
+            legacyAPIEndpoint: 'https://some-legacy-endpoint/<chain_id>',
+            EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+            networkControllerState: {
+              networkConfigurationsByChainId: {
+                [toHex(1337)]: buildCustomNetworkConfiguration({
+                  chainId: toHex(1337),
+                  rpcEndpoints: [
+                    buildCustomRpcEndpoint({
+                      networkClientId: 'AAAA-BBBB-CCCC-DDDD',
+                    }),
+                  ],
+                }),
+              },
+              selectedNetworkClientId: 'AAAA-BBBB-CCCC-DDDD',
+            },
+            clientId: '99999',
+            // Currently initializing the provider overwrites the
+            // `selectedNetworkClientId` we specify above based on whatever
+            // `providerConfig` is. So we prevent the provider from being
+            // initialized to make this test pass. Once `providerConfig` is
+            // removed, then we don't need this anymore and
+            // `selectedNetworkClientId` should no longer be overwritten.
+            initializeNetworkProvider: false,
+          });
 
           await gasFeeController.getGasFeeEstimatesAndStartPolling(
             'some-previously-unseen-token',
           );
 
-          expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(1);
+          expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith({
+            isEIP1559Compatible: false,
+            isLegacyGasAPICompatible: true,
+            fetchGasEstimates,
+            fetchGasEstimatesUrl: 'https://some-eip-1559-endpoint/1337',
+            fetchLegacyGasPriceEstimates,
+            fetchLegacyGasPriceEstimatesUrl:
+              'https://some-legacy-endpoint/1337',
+            fetchEthGasPriceEstimate,
+            calculateTimeEstimate,
+            clientId: '99999',
+            ethQuery: expect.any(EthQuery),
+            nonRPCGasFeeApisDisabled: false,
+          });
         });
 
         it('should make further calls to determineGasFeeCalculations on a set interval', async () => {
-          setupGasFeeController();
+          const pollingInterval = 10000;
+          await setupGasFeeController({ interval: pollingInterval });
 
           await gasFeeController.getGasFeeEstimatesAndStartPolling(
             'some-previously-unseen-token',
           );
-          await clock.nextAsync();
+          await jest.advanceTimersByTimeAsync(pollingInterval);
 
           expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
         });
@@ -308,7 +645,7 @@ describe('GasFeeController', () => {
 
     describe('if called twice with undefined', () => {
       it('should not call determineGasFeeCalculations again', async () => {
-        setupGasFeeController();
+        await setupGasFeeController();
 
         await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
         await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
@@ -317,12 +654,13 @@ describe('GasFeeController', () => {
       });
 
       it('should not make more than one call to determineGasFeeCalculations per set interval', async () => {
-        setupGasFeeController();
+        const pollingInterval = 10000;
+        await setupGasFeeController({ interval: pollingInterval });
 
         await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
         await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
-        await clock.nextAsync();
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
+        await jest.advanceTimersByTimeAsync(pollingInterval);
 
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(3);
       });
@@ -330,7 +668,7 @@ describe('GasFeeController', () => {
 
     describe('if called once with undefined and again with the same token', () => {
       it('should call determineGasFeeCalculations again', async () => {
-        setupGasFeeController();
+        await setupGasFeeController();
 
         const pollToken =
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
@@ -340,13 +678,14 @@ describe('GasFeeController', () => {
       });
 
       it('should not make more than one call to determineGasFeeCalculations per set interval', async () => {
-        setupGasFeeController();
+        const pollingInterval = 10000;
+        await setupGasFeeController({ interval: pollingInterval });
 
         const pollToken =
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
         await gasFeeController.getGasFeeEstimatesAndStartPolling(pollToken);
-        await clock.nextAsync();
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
+        await jest.advanceTimersByTimeAsync(pollingInterval);
 
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(4);
       });
@@ -354,7 +693,7 @@ describe('GasFeeController', () => {
 
     describe('if called twice, both with previously unseen tokens', () => {
       it('should not call determineGasFeeCalculations again', async () => {
-        setupGasFeeController();
+        await setupGasFeeController();
 
         await gasFeeController.getGasFeeEstimatesAndStartPolling(
           'some-previously-unseen-token-1',
@@ -368,7 +707,8 @@ describe('GasFeeController', () => {
       });
 
       it('should not make more than one call to determineGasFeeCalculations per set interval', async () => {
-        setupGasFeeController();
+        const pollingInterval = 10000;
+        await setupGasFeeController({ interval: pollingInterval });
 
         await gasFeeController.getGasFeeEstimatesAndStartPolling(
           'some-previously-unseen-token-1',
@@ -377,11 +717,45 @@ describe('GasFeeController', () => {
         await gasFeeController.getGasFeeEstimatesAndStartPolling(
           'some-previously-unseen-token-2',
         );
-        await clock.nextAsync();
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
+        await jest.advanceTimersByTimeAsync(pollingInterval);
 
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(3);
       });
+    });
+  });
+
+  describe('enableNonRPCGasFeeApis', () => {
+    it('should set state.nonRPCGasFeeApisDisabled to true', async () => {
+      await setupGasFeeController({
+        state: {
+          ...buildMockGasFeeStateEthGasPrice(),
+          nonRPCGasFeeApisDisabled: false,
+        },
+      });
+
+      // TODO: Either fix this lint violation or explain why it's necessary to ignore.
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await gasFeeController.enableNonRPCGasFeeApis();
+
+      expect(gasFeeController.state.nonRPCGasFeeApisDisabled).toBe(false);
+    });
+  });
+
+  describe('disableNonRPCGasFeeApis', () => {
+    it('should set state.nonRPCGasFeeApisDisabled to false', async () => {
+      await setupGasFeeController({
+        state: {
+          ...buildMockGasFeeStateEthGasPrice(),
+          nonRPCGasFeeApisDisabled: true,
+        },
+      });
+
+      // TODO: Either fix this lint violation or explain why it's necessary to ignore.
+      // eslint-disable-next-line @typescript-eslint/await-thenable
+      await gasFeeController.disableNonRPCGasFeeApis();
+
+      expect(gasFeeController.state.nonRPCGasFeeApisDisabled).toBe(true);
     });
   });
 
@@ -389,43 +763,46 @@ describe('GasFeeController', () => {
     describe('assuming that getGasFeeEstimatesAndStartPolling was already called exactly once', () => {
       describe('given the same token as the result of the first call', () => {
         it('should prevent calls to determineGasFeeCalculations from being made periodically', async () => {
-          setupGasFeeController();
+          const pollingInterval = 10000;
+          await setupGasFeeController({ interval: pollingInterval });
           const pollToken =
             await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
-          await clock.nextAsync();
+          await jest.advanceTimersByTimeAsync(pollingInterval);
           expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
 
           gasFeeController.disconnectPoller(pollToken);
 
-          await clock.nextAsync();
+          await jest.advanceTimersByTimeAsync(pollingInterval);
           expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
         });
 
         it('should make it so that a second call to getGasFeeEstimatesAndStartPolling with the same token has the same effect as the inaugural call', async () => {
-          setupGasFeeController();
+          const pollingInterval = 10000;
+          await setupGasFeeController({ interval: pollingInterval });
           const pollToken =
             await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
-          await clock.nextAsync();
+          await jest.advanceTimersByTimeAsync(pollingInterval);
           expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
 
           gasFeeController.disconnectPoller(pollToken);
 
           await gasFeeController.getGasFeeEstimatesAndStartPolling(pollToken);
-          await clock.nextAsync();
+          await jest.advanceTimersByTimeAsync(pollingInterval);
           expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(4);
         });
       });
 
       describe('given a previously unseen token', () => {
         it('should not prevent calls to determineGasFeeCalculations from being made periodically', async () => {
-          setupGasFeeController();
+          const pollingInterval = 10000;
+          await setupGasFeeController({ interval: pollingInterval });
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
-          await clock.nextAsync();
+          await jest.advanceTimersByTimeAsync(pollingInterval);
           expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
 
           gasFeeController.disconnectPoller('some-previously-unseen-token');
 
-          await clock.nextAsync();
+          await jest.advanceTimersByTimeAsync(pollingInterval);
           expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(3);
         });
       });
@@ -433,23 +810,25 @@ describe('GasFeeController', () => {
 
     describe('if getGasFeeEstimatesAndStartPolling was called twice with different tokens', () => {
       it('should not prevent calls to determineGasFeeCalculations from being made periodically', async () => {
-        setupGasFeeController();
+        const pollingInterval = 10000;
+        await setupGasFeeController();
+        // Passing undefined generates a new token
         const pollToken1 =
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
         await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
-        await clock.nextAsync();
-        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
+        await jest.advanceTimersByTimeAsync(pollingInterval);
+        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(1);
 
         gasFeeController.disconnectPoller(pollToken1);
 
-        await clock.nextAsync();
-        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(3);
+        await jest.advanceTimersByTimeAsync(pollingInterval);
+        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
       });
     });
 
     describe('if getGasFeeEstimatesAndStartPolling was never called', () => {
-      it('should not throw an error', () => {
-        setupGasFeeController();
+      it('should not throw an error', async () => {
+        await setupGasFeeController();
         expect(() =>
           gasFeeController.disconnectPoller('some-token'),
         ).not.toThrow();
@@ -460,33 +839,35 @@ describe('GasFeeController', () => {
   describe('stopPolling', () => {
     describe('assuming that getGasFeeEstimatesAndStartPolling was already called exactly once', () => {
       it('should prevent calls to determineGasFeeCalculations from being made periodically', async () => {
-        setupGasFeeController();
+        const pollingInterval = 10000;
+        await setupGasFeeController({ interval: pollingInterval });
         await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
 
         gasFeeController.stopPolling();
 
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
       });
 
       it('should make it so that a second call to getGasFeeEstimatesAndStartPolling with the same token has the same effect as the inaugural call', async () => {
-        setupGasFeeController();
+        const pollingInterval = 10000;
+        await setupGasFeeController({ interval: pollingInterval });
         const pollToken =
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(2);
 
         gasFeeController.stopPolling();
 
         await gasFeeController.getGasFeeEstimatesAndStartPolling(pollToken);
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(4);
       });
 
       it('should revert the state back to its original form', async () => {
-        setupGasFeeController();
+        await setupGasFeeController();
         await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
 
         gasFeeController.stopPolling();
@@ -496,57 +877,59 @@ describe('GasFeeController', () => {
           {},
         );
 
-        expect(gasFeeController.state.gasEstimateType).toStrictEqual('none');
+        expect(gasFeeController.state.gasEstimateType).toBe('none');
       });
     });
 
     describe('if getGasFeeEstimatesAndStartPolling was called multiple times with the same token (thereby restarting the polling once)', () => {
       it('should prevent calls to determineGasFeeCalculations from being made periodically', async () => {
-        setupGasFeeController();
+        const pollingInterval = 10000;
+        await setupGasFeeController({ interval: pollingInterval });
         const pollToken =
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
         await gasFeeController.getGasFeeEstimatesAndStartPolling(pollToken);
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(3);
 
         gasFeeController.stopPolling();
 
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(3);
       });
 
       it('should make it so that another call to getGasFeeEstimatesAndStartPolling with a previously generated token has the same effect as the inaugural call', async () => {
-        setupGasFeeController();
+        const pollingInterval = 10000;
+        await setupGasFeeController({ interval: pollingInterval });
         const pollToken =
           await gasFeeController.getGasFeeEstimatesAndStartPolling(undefined);
         await gasFeeController.getGasFeeEstimatesAndStartPolling(pollToken);
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(3);
 
         gasFeeController.stopPolling();
 
         await gasFeeController.getGasFeeEstimatesAndStartPolling(pollToken);
-        await clock.nextAsync();
+        await jest.advanceTimersByTimeAsync(pollingInterval);
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(5);
       });
     });
 
     describe('if getGasFeeEstimatesAndStartPolling was never called', () => {
-      it('should not throw an error', () => {
-        setupGasFeeController();
+      it('should not throw an error', async () => {
+        await setupGasFeeController();
         expect(() => gasFeeController.stopPolling()).not.toThrow();
       });
     });
   });
 
-  describe('_fetchGasFeeEstimateData', () => {
+  describe('fetchGasFeeEstimates', () => {
     describe('when on any network supporting legacy gas estimation api', () => {
-      const defaultConstructorOptions = {
+      const getDefaultOptions = () => ({
         getIsEIP1559Compatible: jest.fn().mockResolvedValue(false),
         getCurrentNetworkLegacyGasAPICompatibility: jest
           .fn()
           .mockReturnValue(true),
-      };
+      });
       const mockDetermineGasFeeCalculations = buildMockGasFeeStateLegacy();
 
       beforeEach(() => {
@@ -555,10 +938,55 @@ describe('GasFeeController', () => {
         );
       });
 
-      it('should update the state with a fetched set of estimates', async () => {
-        setupGasFeeController(defaultConstructorOptions);
+      it('should call determineGasFeeCalculations correctly', async () => {
+        await setupGasFeeController({
+          ...getDefaultOptions(),
+          legacyAPIEndpoint: 'https://some-legacy-endpoint/<chain_id>',
+          EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+          networkControllerState: {
+            networkConfigurationsByChainId: {
+              [toHex(1337)]: buildCustomNetworkConfiguration({
+                chainId: toHex(1337),
+                rpcEndpoints: [
+                  buildCustomRpcEndpoint({
+                    networkClientId: 'AAAA-BBBB-CCCC-DDDD',
+                  }),
+                ],
+              }),
+            },
+            selectedNetworkClientId: 'AAAA-BBBB-CCCC-DDDD',
+          },
+          clientId: '99999',
+          // Currently initializing the provider overwrites the
+          // `selectedNetworkClientId` we specify above based on whatever
+          // `providerConfig` is. So we prevent the provider from being
+          // initialized to make this test pass. Once `providerConfig` is
+          // removed, then we don't need this anymore and
+          // `selectedNetworkClientId` should no longer be overwritten.
+          initializeNetworkProvider: false,
+        });
 
-        await gasFeeController._fetchGasFeeEstimateData();
+        await gasFeeController.fetchGasFeeEstimates();
+
+        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith({
+          isEIP1559Compatible: false,
+          isLegacyGasAPICompatible: true,
+          fetchGasEstimates,
+          fetchGasEstimatesUrl: 'https://some-eip-1559-endpoint/1337',
+          fetchLegacyGasPriceEstimates,
+          fetchLegacyGasPriceEstimatesUrl: 'https://some-legacy-endpoint/1337',
+          fetchEthGasPriceEstimate,
+          calculateTimeEstimate,
+          clientId: '99999',
+          ethQuery: expect.any(EthQuery),
+          nonRPCGasFeeApisDisabled: false,
+        });
+      });
+
+      it('should update the state with a fetched set of estimates', async () => {
+        await setupGasFeeController(getDefaultOptions());
+
+        await gasFeeController.fetchGasFeeEstimates();
 
         expect(gasFeeController.state).toMatchObject(
           mockDetermineGasFeeCalculations,
@@ -566,16 +994,16 @@ describe('GasFeeController', () => {
       });
 
       it('should return the same data that it puts into state', async () => {
-        setupGasFeeController(defaultConstructorOptions);
+        await setupGasFeeController(getDefaultOptions());
 
-        const estimateData = await gasFeeController._fetchGasFeeEstimateData();
+        const estimateData = await gasFeeController.fetchGasFeeEstimates();
 
         expect(estimateData).toMatchObject(mockDetermineGasFeeCalculations);
       });
 
       it('should call determineGasFeeCalculations correctly when getChainId returns a number input', async () => {
-        setupGasFeeController({
-          ...defaultConstructorOptions,
+        await setupGasFeeController({
+          ...getDefaultOptions(),
           legacyAPIEndpoint: 'http://legacy.endpoint/<chain_id>',
           getChainId: jest.fn().mockReturnValue(1),
         });
@@ -590,13 +1018,13 @@ describe('GasFeeController', () => {
       });
 
       it('should call determineGasFeeCalculations correctly when getChainId returns a hexstring input', async () => {
-        setupGasFeeController({
-          ...defaultConstructorOptions,
+        await setupGasFeeController({
+          ...getDefaultOptions(),
           legacyAPIEndpoint: 'http://legacy.endpoint/<chain_id>',
           getChainId: jest.fn().mockReturnValue('0x1'),
         });
 
-        await gasFeeController._fetchGasFeeEstimateData();
+        await gasFeeController.fetchGasFeeEstimates();
 
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -605,14 +1033,50 @@ describe('GasFeeController', () => {
         );
       });
 
+      it('should call determineGasFeeCalculations correctly when nonRPCGasFeeApisDisabled is true', async () => {
+        await setupGasFeeController({
+          ...getDefaultOptions(),
+          state: {
+            ...buildMockGasFeeStateEthGasPrice(),
+            nonRPCGasFeeApisDisabled: true,
+          },
+        });
+
+        await gasFeeController.fetchGasFeeEstimates();
+
+        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith(
+          expect.objectContaining({
+            nonRPCGasFeeApisDisabled: true,
+          }),
+        );
+      });
+
+      it('should call determineGasFeeCalculations correctly when nonRPCGasFeeApisDisabled is false', async () => {
+        await setupGasFeeController({
+          ...getDefaultOptions(),
+          state: {
+            ...buildMockGasFeeStateEthGasPrice(),
+            nonRPCGasFeeApisDisabled: false,
+          },
+        });
+
+        await gasFeeController.fetchGasFeeEstimates();
+
+        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith(
+          expect.objectContaining({
+            nonRPCGasFeeApisDisabled: false,
+          }),
+        );
+      });
+
       it('should call determineGasFeeCalculations correctly when getChainId returns a numeric string input', async () => {
-        setupGasFeeController({
-          ...defaultConstructorOptions,
+        await setupGasFeeController({
+          ...getDefaultOptions(),
           legacyAPIEndpoint: 'http://legacy.endpoint/<chain_id>',
           getChainId: jest.fn().mockReturnValue('1'),
         });
 
-        await gasFeeController._fetchGasFeeEstimateData();
+        await gasFeeController.fetchGasFeeEstimates();
 
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -623,9 +1087,9 @@ describe('GasFeeController', () => {
     });
 
     describe('when on any network supporting EIP-1559', () => {
-      const defaultConstructorOptions = {
+      const getDefaultOptions = () => ({
         getIsEIP1559Compatible: jest.fn().mockResolvedValue(true),
-      };
+      });
       const mockDetermineGasFeeCalculations = buildMockGasFeeStateFeeMarket();
 
       beforeEach(() => {
@@ -634,10 +1098,55 @@ describe('GasFeeController', () => {
         );
       });
 
-      it('should update the state with a fetched set of estimates', async () => {
-        setupGasFeeController(defaultConstructorOptions);
+      it('should call determineGasFeeCalculations correctly', async () => {
+        await setupGasFeeController({
+          ...getDefaultOptions(),
+          legacyAPIEndpoint: 'https://some-legacy-endpoint/<chain_id>',
+          EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+          networkControllerState: {
+            networkConfigurationsByChainId: {
+              [toHex(1337)]: buildCustomNetworkConfiguration({
+                chainId: toHex(1337),
+                rpcEndpoints: [
+                  buildCustomRpcEndpoint({
+                    networkClientId: 'AAAA-BBBB-CCCC-DDDD',
+                  }),
+                ],
+              }),
+            },
+            selectedNetworkClientId: 'AAAA-BBBB-CCCC-DDDD',
+          },
+          clientId: '99999',
+          // Currently initializing the provider overwrites the
+          // `selectedNetworkClientId` we specify above based on whatever
+          // `providerConfig` is. So we prevent the provider from being
+          // initialized to make this test pass. Once `providerConfig` is
+          // removed, then we don't need this anymore and
+          // `selectedNetworkClientId` should no longer be overwritten.
+          initializeNetworkProvider: false,
+        });
 
-        await gasFeeController._fetchGasFeeEstimateData();
+        await gasFeeController.fetchGasFeeEstimates();
+
+        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith({
+          isEIP1559Compatible: true,
+          isLegacyGasAPICompatible: false,
+          fetchGasEstimates,
+          fetchGasEstimatesUrl: 'https://some-eip-1559-endpoint/1337',
+          fetchLegacyGasPriceEstimates,
+          fetchLegacyGasPriceEstimatesUrl: 'https://some-legacy-endpoint/1337',
+          fetchEthGasPriceEstimate,
+          calculateTimeEstimate,
+          clientId: '99999',
+          ethQuery: expect.any(EthQuery),
+          nonRPCGasFeeApisDisabled: false,
+        });
+      });
+
+      it('should update the state with a fetched set of estimates', async () => {
+        await setupGasFeeController(getDefaultOptions());
+
+        await gasFeeController.fetchGasFeeEstimates();
 
         expect(gasFeeController.state).toMatchObject(
           mockDetermineGasFeeCalculations,
@@ -645,37 +1154,21 @@ describe('GasFeeController', () => {
       });
 
       it('should return the same data that it puts into state', async () => {
-        setupGasFeeController(defaultConstructorOptions);
+        await setupGasFeeController(getDefaultOptions());
 
-        const estimateData = await gasFeeController._fetchGasFeeEstimateData();
+        const estimateData = await gasFeeController.fetchGasFeeEstimates();
 
         expect(estimateData).toMatchObject(mockDetermineGasFeeCalculations);
       });
 
-      it('should call determineGasFeeCalculations correctly when getChainId returns a number input', async () => {
-        setupGasFeeController({
-          ...defaultConstructorOptions,
-          EIP1559APIEndpoint: 'http://eip-1559.endpoint/<chain_id>',
-          getChainId: jest.fn().mockReturnValue(1),
-        });
-
-        await gasFeeController._fetchGasFeeEstimateData();
-
-        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith(
-          expect.objectContaining({
-            fetchGasEstimatesUrl: 'http://eip-1559.endpoint/1',
-          }),
-        );
-      });
-
-      it('should call determineGasFeeCalculations correctly when getChainId returns a hexstring input', async () => {
-        setupGasFeeController({
-          ...defaultConstructorOptions,
+      it('should call determineGasFeeCalculations with a URL that contains the chain ID', async () => {
+        await setupGasFeeController({
+          ...getDefaultOptions(),
           EIP1559APIEndpoint: 'http://eip-1559.endpoint/<chain_id>',
           getChainId: jest.fn().mockReturnValue('0x1'),
         });
 
-        await gasFeeController._fetchGasFeeEstimateData();
+        await gasFeeController.fetchGasFeeEstimates();
 
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith(
           expect.objectContaining({
@@ -683,22 +1176,418 @@ describe('GasFeeController', () => {
           }),
         );
       });
+    });
+    describe('when passed a networkClientId in options object', () => {
+      const getDefaultOptions = () => ({
+        getIsEIP1559Compatible: jest.fn().mockResolvedValue(true),
+        networkControllerState: {
+          networksMetadata: {
+            'linea-sepolia': {
+              EIPS: {
+                1559: true,
+              },
+              status: NetworkStatus.Available,
+            },
+            sepolia: {
+              EIPS: {
+                1559: true,
+              },
+              status: NetworkStatus.Available,
+            },
+            'test-network-client-id': {
+              EIPS: {
+                1559: true,
+              },
+              status: NetworkStatus.Available,
+            },
+          },
+        },
+      });
+      const mockDetermineGasFeeCalculations = buildMockGasFeeStateFeeMarket();
 
-      it('should call determineGasFeeCalculations correctly when getChainId returns a numeric string input', async () => {
-        setupGasFeeController({
-          ...defaultConstructorOptions,
-          EIP1559APIEndpoint: 'http://eip-1559.endpoint/<chain_id>',
-          getChainId: jest.fn().mockReturnValue('1'),
+      beforeEach(() => {
+        mockedDetermineGasFeeCalculations.mockResolvedValue(
+          mockDetermineGasFeeCalculations,
+        );
+      });
+
+      it('should call determineGasFeeCalculations correctly', async () => {
+        await setupGasFeeController({
+          ...getDefaultOptions(),
+          legacyAPIEndpoint: 'https://some-legacy-endpoint/<chain_id>',
+          EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+          clientId: '99999',
         });
 
-        await gasFeeController._fetchGasFeeEstimateData();
+        await gasFeeController.fetchGasFeeEstimates({
+          networkClientId: 'sepolia',
+        });
+
+        expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith({
+          isEIP1559Compatible: true,
+          isLegacyGasAPICompatible: false,
+          fetchGasEstimates,
+          fetchGasEstimatesUrl: `https://some-eip-1559-endpoint/${convertHexToDecimal(
+            ChainId.sepolia,
+          )}`,
+          fetchLegacyGasPriceEstimates,
+          fetchLegacyGasPriceEstimatesUrl: `https://some-legacy-endpoint/${convertHexToDecimal(
+            ChainId.sepolia,
+          )}`,
+          fetchEthGasPriceEstimate,
+          calculateTimeEstimate,
+          clientId: '99999',
+          ethQuery: expect.any(EthQuery),
+          nonRPCGasFeeApisDisabled: false,
+        });
+      });
+
+      describe("the chainId of the networkClientId matches the globally selected network's chainId", () => {
+        it('should update the globally selected network state with a fetched set of estimates', async () => {
+          await setupGasFeeController({
+            ...getDefaultOptions(),
+            getChainId: jest.fn().mockReturnValue(ChainId.sepolia),
+            onNetworkDidChange: jest.fn(),
+          });
+
+          await gasFeeController.fetchGasFeeEstimates({
+            networkClientId: 'sepolia',
+          });
+
+          expect(gasFeeController.state).toMatchObject(
+            mockDetermineGasFeeCalculations,
+          );
+        });
+
+        it('should update the gasFeeEstimatesByChainId state with a fetched set of estimates', async () => {
+          await setupGasFeeController({
+            ...getDefaultOptions(),
+            getChainId: jest.fn().mockReturnValue(ChainId.sepolia),
+            onNetworkDidChange: jest.fn(),
+          });
+
+          await gasFeeController.fetchGasFeeEstimates({
+            networkClientId: 'sepolia',
+          });
+
+          expect(
+            gasFeeController.state.gasFeeEstimatesByChainId?.[ChainId.sepolia],
+          ).toMatchObject(mockDetermineGasFeeCalculations);
+        });
+      });
+
+      describe("the chainId of the networkClientId does not match the globally selected network's chainId", () => {
+        it('should not update the globally selected network state with a fetched set of estimates', async () => {
+          await setupGasFeeController({
+            ...getDefaultOptions(),
+            getChainId: jest.fn().mockReturnValue(ChainId.mainnet),
+            onNetworkDidChange: jest.fn(),
+          });
+
+          await gasFeeController.fetchGasFeeEstimates({
+            networkClientId: 'sepolia',
+          });
+
+          expect(gasFeeController.state).toMatchObject({
+            gasFeeEstimates: {},
+            estimatedGasFeeTimeBounds: {},
+            gasEstimateType: GAS_ESTIMATE_TYPES.NONE,
+          });
+        });
+
+        it('should update the gasFeeEstimatesByChainId state with a fetched set of estimates', async () => {
+          await setupGasFeeController({
+            ...getDefaultOptions(),
+            getChainId: jest.fn().mockReturnValue(ChainId.mainnet),
+            onNetworkDidChange: jest.fn(),
+          });
+
+          await gasFeeController.fetchGasFeeEstimates({
+            networkClientId: 'sepolia',
+          });
+
+          expect(
+            gasFeeController.state.gasFeeEstimatesByChainId?.[ChainId.sepolia],
+          ).toMatchObject(mockDetermineGasFeeCalculations);
+        });
+      });
+
+      it('should return the same data that it puts into state', async () => {
+        await setupGasFeeController(getDefaultOptions());
+
+        const estimateData = await gasFeeController.fetchGasFeeEstimates({
+          networkClientId: 'sepolia',
+        });
+
+        expect(estimateData).toMatchObject(mockDetermineGasFeeCalculations);
+      });
+
+      it('should call determineGasFeeCalculations with a URL that contains the chain ID', async () => {
+        await setupGasFeeController({
+          ...getDefaultOptions(),
+          EIP1559APIEndpoint: 'http://eip-1559.endpoint/<chain_id>',
+        });
+
+        await gasFeeController.fetchGasFeeEstimates({
+          networkClientId: 'sepolia',
+        });
 
         expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith(
           expect.objectContaining({
-            fetchGasEstimatesUrl: 'http://eip-1559.endpoint/1',
+            fetchGasEstimatesUrl: `http://eip-1559.endpoint/${convertHexToDecimal(
+              ChainId.sepolia,
+            )}`,
           }),
         );
       });
+    });
+  });
+
+  describe('polling (by networkClientId)', () => {
+    it('should call determineGasFeeCalculations (via _executePoll) with a URL that contains the chainId corresponding to the networkClientId immedaitely and after each interval passed via the constructor', async () => {
+      const pollingInterval = 10000;
+      await setupGasFeeController({
+        getIsEIP1559Compatible: jest.fn().mockResolvedValue(false),
+        getCurrentNetworkLegacyGasAPICompatibility: jest
+          .fn()
+          .mockReturnValue(true),
+        legacyAPIEndpoint: 'https://some-legacy-endpoint/<chain_id>',
+        EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+        networkControllerState: {
+          networksMetadata: {
+            'linea-sepolia': {
+              EIPS: {
+                1559: true,
+              },
+              status: NetworkStatus.Available,
+            },
+            sepolia: {
+              EIPS: {
+                1559: true,
+              },
+              status: NetworkStatus.Available,
+            },
+          },
+        },
+        clientId: '99999',
+        interval: pollingInterval,
+      });
+
+      gasFeeController.startPolling({
+        networkClientId: 'linea-sepolia',
+      });
+      await jest.advanceTimersByTimeAsync(0);
+      expect(mockedDetermineGasFeeCalculations).toHaveBeenNthCalledWith(
+        1,
+        expect.objectContaining({
+          fetchGasEstimatesUrl: `https://some-eip-1559-endpoint/${convertHexToDecimal(
+            ChainId['linea-sepolia'],
+          )}`,
+        }),
+      );
+      await jest.advanceTimersByTimeAsync(pollingInterval / 2);
+      expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledTimes(1);
+      await jest.advanceTimersByTimeAsync(pollingInterval / 2);
+      expect(mockedDetermineGasFeeCalculations).toHaveBeenNthCalledWith(
+        2,
+        expect.objectContaining({
+          fetchGasEstimatesUrl: `https://some-eip-1559-endpoint/${convertHexToDecimal(
+            ChainId['linea-sepolia'],
+          )}`,
+        }),
+      );
+      expect(
+        gasFeeController.state.gasFeeEstimatesByChainId?.[
+          ChainId['linea-sepolia']
+        ],
+      ).toStrictEqual(buildMockGasFeeStateFeeMarket());
+
+      gasFeeController.startPolling({
+        networkClientId: 'sepolia',
+      });
+      await jest.advanceTimersByTimeAsync(pollingInterval);
+      expect(mockedDetermineGasFeeCalculations).toHaveBeenCalledWith(
+        expect.objectContaining({
+          fetchGasEstimatesUrl: `https://some-eip-1559-endpoint/${convertHexToDecimal(
+            ChainId.sepolia,
+          )}`,
+        }),
+      );
+    });
+  });
+
+  describe('when the selected network changes', () => {
+    it('updates the chain ID used for the next fetch when notified via the onNetworkDidChange callback', async () => {
+      let networkDidChangeListener:
+        | ((networkControllerState: NetworkState) => Promise<void>)
+        | undefined;
+      const onNetworkDidChange = jest.fn((listener) => {
+        networkDidChangeListener = listener;
+      });
+      await setupGasFeeController({
+        getIsEIP1559Compatible: jest.fn().mockResolvedValue(true),
+        EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+        getChainId: jest.fn().mockReturnValue(ChainId.mainnet),
+        onNetworkDidChange,
+      });
+
+      await gasFeeController.fetchGasFeeEstimates();
+      expect(mockedDetermineGasFeeCalculations).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          fetchGasEstimatesUrl: `https://some-eip-1559-endpoint/${convertHexToDecimal(
+            ChainId.mainnet,
+          )}`,
+        }),
+      );
+
+      // Simulate the network switching to Sepolia.
+      await networkDidChangeListener?.({
+        selectedNetworkClientId: 'sepolia',
+      } as NetworkState);
+
+      await gasFeeController.fetchGasFeeEstimates();
+      expect(mockedDetermineGasFeeCalculations).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          fetchGasEstimatesUrl: `https://some-eip-1559-endpoint/${convertHexToDecimal(
+            ChainId.sepolia,
+          )}`,
+        }),
+      );
+    });
+
+    it('updates the chain ID used for the next fetch when notified via NetworkController:networkDidChange', async () => {
+      const { rootMessenger } = await setupGasFeeController({
+        EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+        initializeNetworkProvider: false,
+      });
+
+      await gasFeeController.fetchGasFeeEstimates();
+      expect(mockedDetermineGasFeeCalculations).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          fetchGasEstimatesUrl: `https://some-eip-1559-endpoint/${convertHexToDecimal(
+            ChainId.mainnet,
+          )}`,
+        }),
+      );
+
+      // Simulate the network switching to Sepolia.
+      rootMessenger.publish('NetworkController:networkDidChange', {
+        selectedNetworkClientId: 'sepolia',
+      } as NetworkState);
+      await flushPromises();
+
+      await gasFeeController.fetchGasFeeEstimates();
+      expect(mockedDetermineGasFeeCalculations).toHaveBeenLastCalledWith(
+        expect.objectContaining({
+          fetchGasEstimatesUrl: `https://some-eip-1559-endpoint/${convertHexToDecimal(
+            ChainId.sepolia,
+          )}`,
+        }),
+      );
+    });
+
+    it('reads the provider once, caches the eth query, then rebuilds it from the provider after a network change', async () => {
+      const provider1 = { id: 1 } as unknown as ProviderProxy;
+      const provider2 = { id: 2 } as unknown as ProviderProxy;
+      const getProvider = jest
+        .fn<ProviderProxy, []>()
+        .mockReturnValueOnce(provider1)
+        .mockReturnValueOnce(provider2);
+      const { rootMessenger } = await setupGasFeeController({
+        getProvider,
+        EIP1559APIEndpoint: 'https://some-eip-1559-endpoint/<chain_id>',
+        initializeNetworkProvider: false,
+      });
+
+      // The provider is read lazily on the first fetch, and the resulting eth
+      // query is cached across subsequent fetches.
+      await gasFeeController.fetchGasFeeEstimates();
+      await gasFeeController.fetchGasFeeEstimates();
+      expect(getProvider).toHaveBeenCalledTimes(1);
+      const ethQueryBeforeChange =
+        mockedDetermineGasFeeCalculations.mock.lastCall?.[0].ethQuery;
+
+      // Simulate the network switching to Sepolia.
+      rootMessenger.publish('NetworkController:networkDidChange', {
+        selectedNetworkClientId: 'sepolia',
+      } as NetworkState);
+      await flushPromises();
+
+      // The next fetch rebuilds the eth query from the provider.
+      await gasFeeController.fetchGasFeeEstimates();
+      expect(getProvider).toHaveBeenCalledTimes(2);
+      const ethQueryAfterChange =
+        mockedDetermineGasFeeCalculations.mock.lastCall?.[0].ethQuery;
+      expect(ethQueryAfterChange).not.toBe(ethQueryBeforeChange);
+    });
+  });
+
+  describe('metadata', () => {
+    beforeEach(async () => {
+      await setupGasFeeController();
+    });
+
+    it('includes expected state in debug snapshots', () => {
+      expect(
+        deriveStateFromMetadata(
+          gasFeeController.state,
+          gasFeeController.metadata,
+          'includeInDebugSnapshot',
+        ),
+      ).toMatchInlineSnapshot(`{}`);
+    });
+
+    it('includes expected state in state logs', () => {
+      expect(
+        deriveStateFromMetadata(
+          gasFeeController.state,
+          gasFeeController.metadata,
+          'includeInStateLogs',
+        ),
+      ).toMatchInlineSnapshot(`
+        {
+          "estimatedGasFeeTimeBounds": {},
+          "gasEstimateType": "none",
+          "gasFeeEstimates": {},
+          "gasFeeEstimatesByChainId": {},
+          "nonRPCGasFeeApisDisabled": false,
+        }
+      `);
+    });
+
+    it('persists expected state', () => {
+      expect(
+        deriveStateFromMetadata(
+          gasFeeController.state,
+          gasFeeController.metadata,
+          'persist',
+        ),
+      ).toMatchInlineSnapshot(`
+        {
+          "estimatedGasFeeTimeBounds": {},
+          "gasEstimateType": "none",
+          "gasFeeEstimates": {},
+          "gasFeeEstimatesByChainId": {},
+          "nonRPCGasFeeApisDisabled": false,
+        }
+      `);
+    });
+
+    it('exposes expected state to UI', () => {
+      expect(
+        deriveStateFromMetadata(
+          gasFeeController.state,
+          gasFeeController.metadata,
+          'usedInUi',
+        ),
+      ).toMatchInlineSnapshot(`
+        {
+          "estimatedGasFeeTimeBounds": {},
+          "gasEstimateType": "none",
+          "gasFeeEstimates": {},
+          "gasFeeEstimatesByChainId": {},
+        }
+      `);
     });
   });
 });
